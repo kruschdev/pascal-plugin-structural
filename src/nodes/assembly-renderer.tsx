@@ -1,3 +1,5 @@
+'use client'
+
 /**
  * Live reactive React-Three-Fiber parametric renderer for `structural:assembly`.
  *
