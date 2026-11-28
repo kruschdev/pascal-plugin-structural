@@ -71,4 +71,37 @@ describe('IRC R302.11 Fire Blocking & R302.12 Draftstopping Engine', () => {
     expect(audit.findings.some((f) => f.category === 'fire-blocking' && f.codeRef === 'IRC R302.11.1')).toBe(true)
     expect(audit.findings.some((f) => f.category === 'fire-blocking' && f.codeRef === 'IRC R302.11(2)')).toBe(true)
   })
+
+  test('excludes outdoor yard, lawn, porch, and thin landscape pads from IRC R302.12 floor/attic draftstops', () => {
+    const nodes: Record<string, SceneNodeLike> = {
+      lvl1: { id: 'lvl1', type: 'level' },
+      w_n: { id: 'w_n', type: 'wall', parentId: 'lvl1', start: [-6.5, -5], end: [6.5, -5], height: 2.8, thickness: 0.16 },
+      yard: {
+        id: 'yard',
+        type: 'slab',
+        parentId: 'lvl1',
+        name: 'Bungalow Yard',
+        thickness: 0.04,
+        polygon: [[-9, -10], [9, -10], [9, 10], [-9, 10]],
+        elevation: 0,
+      },
+      house: {
+        id: 'house',
+        type: 'slab',
+        parentId: 'lvl1',
+        name: 'Main House Slab',
+        thickness: 0.18,
+        polygon: [[-6.5, -5], [6.5, -5], [6.5, 6.5], [-6.5, 6.5]],
+        elevation: 0.12,
+      },
+    }
+
+    const derived = deriveRequiredFirestops({ nodes, levelId: 'lvl1', hasAttic: true })
+    const floorDs = derived.filter((d) => d.firestopKind === 'floor-draftstop')
+    const atticDs = derived.filter((d) => d.firestopKind === 'attic-draftstop')
+    expect(floorDs).toHaveLength(1)
+    expect(floorDs[0]!.start[0]).toBeGreaterThanOrEqual(-6.5)
+    expect(floorDs[0]!.end[0]).toBeLessThanOrEqual(6.5)
+    expect(atticDs).toHaveLength(0)
+  })
 })

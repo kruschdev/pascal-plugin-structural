@@ -218,11 +218,13 @@ export default function StructuralHostPanel() {
         setWallModeBeforeXray(viewerState.wallMode ?? 'up')
         viewerState.setWallMode('down')
       }
-      // VIS-V3-08: Hide architectural roof/roof-segment/ceiling shells so roof framing skeleton is clearly visible
+      // VIS-V3-08: Hide architectural roof/roof-segment/ceiling/chimney shells so roof framing skeleton is clearly visible
+      const isRoofShellType = (t: string) =>
+        t === 'roof' || t === 'roof-segment' || t === 'ceiling' || t === 'chimney' || t === 'dormer' || t === 'skylight' || t === 'solar-panel'
       const newlyHiddenIds: string[] = []
       const updates: Array<{ id: string; data: Record<string, unknown> }> = []
       for (const n of Object.values(latestRecord)) {
-        if ((n.type === 'roof' || n.type === 'roof-segment' || n.type === 'ceiling') && n.visible !== false) {
+        if (isRoofShellType(String(n.type)) && n.visible !== false) {
           newlyHiddenIds.push(n.id)
           updates.push({ id: n.id, data: { visible: false } })
         }
@@ -248,7 +250,13 @@ export default function StructuralHostPanel() {
           : Object.values(latestRecord)
               .filter(
                 (n) =>
-                  (n.type === 'roof' || n.type === 'roof-segment' || n.type === 'ceiling') &&
+                  (n.type === 'roof' ||
+                    n.type === 'roof-segment' ||
+                    n.type === 'ceiling' ||
+                    n.type === 'chimney' ||
+                    n.type === 'dormer' ||
+                    n.type === 'skylight' ||
+                    n.type === 'solar-panel') &&
                   n.visible === false,
               )
               .map((n) => n.id)
@@ -614,9 +622,11 @@ export default function StructuralHostPanel() {
         hostWallId = seg.wall.wall.id
       }
     } else if (kind === 'chase-chimney-shaft') {
-      // Compact 22"x22" mineral-wool shaft firestop tucked into an interior corner at ceiling plane
-      const chaseX = Number((b.minX + 0.45).toFixed(2))
-      const chaseZ = Number((b.minZ + 0.45).toFixed(2))
+      // Compact 22"x22" mineral-wool shaft firestop tucked into an interior building corner at ceiling plane
+      const wallMinX = levelWalls.length > 0 ? Math.min(...levelWalls.flatMap((w) => [w.sx, w.ex])) : b.minX
+      const wallMinZ = levelWalls.length > 0 ? Math.min(...levelWalls.flatMap((w) => [w.sz, w.ez])) : b.minZ
+      const chaseX = Number((wallMinX + 0.45).toFixed(2))
+      const chaseZ = Number((wallMinZ + 0.45).toFixed(2))
       start = [Number((chaseX - 0.28).toFixed(2)), chaseZ]
       end = [Number((chaseX + 0.28).toFixed(2)), chaseZ]
       elevationY = Number((b.baseElevationM + Math.max(2.0, b.avgWallHeightM - 0.28)).toFixed(2))

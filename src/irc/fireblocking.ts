@@ -85,6 +85,17 @@ function polygonBounds(poly: ReadonlyArray<Vec2>): { minX: number; maxX: number;
   return { minX, maxX, minZ, maxZ }
 }
 
+const OUTDOOR_DRAFTSTOP_SLAB_RE =
+  /\b(pool|swimming|piscine|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving|turf|grass|landscape|ground)\b/i
+
+function isOutdoorLandscapeSlab(slab: SceneNodeLike): boolean {
+  const name = typeof slab.name === 'string' ? slab.name : ''
+  if (name && OUTDOOR_DRAFTSTOP_SLAB_RE.test(name)) return true
+  const thickness = typeof slab.thickness === 'number' ? slab.thickness : undefined
+  if (thickness !== undefined && Number.isFinite(thickness) && thickness < 0.08) return true
+  return false
+}
+
 /**
  * Derive all IRC R302.11 fire-blocking and IRC R302.12 draftstopping locations for a level.
  */
@@ -101,6 +112,7 @@ export function deriveRequiredFirestops(params: {
 
   const walls = all.filter((n) => n.type === 'wall' && Array.isArray(n.start) && Array.isArray(n.end))
   const slabs = all.filter((n) => n.type === 'slab' && Array.isArray(n.polygon) && n.polygon.length >= 3)
+  const interiorSlabs = slabs.filter((s) => !isOutdoorLandscapeSlab(s))
   const stairs = all.filter((n) => n.type === 'stair' || n.type === 'stairs')
   const zones = all.filter((n) => n.type === 'zone' || n.type === 'room')
 
@@ -379,8 +391,8 @@ export function deriveRequiredFirestops(params: {
     }
   }
 
-  // 6. IRC R302.12: Floor-ceiling draftstopping (every concealed floor-ceiling space > 1,000 sq ft)
-  for (const slab of slabs) {
+  // 6. IRC R302.12: Floor-ceiling draftstopping (every enclosed floor-ceiling space > 1,000 sq ft; excludes outdoor/landscape slabs)
+  for (const slab of interiorSlabs) {
     const areaSqFt = polygonAreaSqFt(slab.polygon!)
     const needsDraftstop = areaSqFt > 1000
     if (!needsDraftstop) continue
@@ -414,9 +426,9 @@ export function deriveRequiredFirestops(params: {
     }
   }
 
-  // 7. IRC R302.12.1: Attic draftstopping (> 3,000 sq ft, subdivided into <= 3,000 sq ft compartments)
+  // 7. IRC R302.12.1: Attic draftstopping (> 3,000 sq ft, subdivided into <= 3,000 sq ft compartments; excludes outdoor/landscape slabs)
   if (hasAttic) {
-    for (const slab of slabs) {
+    for (const slab of interiorSlabs) {
       const areaSqFt = polygonAreaSqFt(slab.polygon!)
       if (areaSqFt <= 3000) continue
       const b = polygonBounds(slab.polygon!)
