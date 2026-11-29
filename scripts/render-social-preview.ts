@@ -216,7 +216,7 @@ const html = `<!doctype html>
     <div class="stats">
       <div class="stat"><div class="num amber">62</div><div class="lbl">MIT 3D CAD .glb Models</div></div>
       <div class="stat"><div class="num sky">47</div><div class="lbl">Simpson-Class SKUs</div></div>
-      <div class="stat"><div class="num emerald">55/55</div><div class="lbl">IRC &amp; NDS Tests</div></div>
+      <div class="stat"><div class="num emerald">105/105</div><div class="lbl">IRC &amp; NDS Tests</div></div>
     </div>
     <div class="tags">
       <span class="tag">Priority #1 MEP Right-of-Way</span>

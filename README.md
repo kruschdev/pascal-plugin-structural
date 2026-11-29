@@ -4,14 +4,14 @@
 [![Pascal Plugin API v1](https://img.shields.io/badge/Pascal_Plugin_API-v1-38bdf8.svg)](https://github.com/pascalorg/editor)
 [![Kernel](https://img.shields.io/badge/Kernel-%40kruschdev%2Fpascal--mep--kernel-a78bfa.svg)](https://github.com/kruschdev/pascal-mep-kernel)
 [![3D CAD Models](https://img.shields.io/badge/MIT_3D_CAD_Models-62_.glb-10b981.svg)](./docs/CAD-CATALOG.md)
-[![IRC/NDS Tests](https://img.shields.io/badge/Tests-104%2F104_Passing-22c55e.svg)](./src/__tests__)
+[![IRC/NDS Tests](https://img.shields.io/badge/Tests-105%2F105_Passing-22c55e.svg)](./src/__tests__)
 
 An open-source, MIT-licensed **Residential and Light-Commercial IRC / AWC NDS / WFCM / AISC Structural Framing** plugin for [Pascal Editor](https://github.com/pascalorg/editor) (`pluginId: krusch:structural`).
 
 I built this as a standalone external plugin implementing Pascal's full Plugin API v1 and `E-016` agent contracts on top of [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel) so it drops cleanly into any Pascal host without requiring upstream core merges. It anchors **Priority #1** in the 4-trade right-of-way hierarchy (`1. Structural -> 2. Plumbing -> 3. HVAC -> 4. Electrical`), sharing exact roof planes, 3D opening prisms, concave footprints, rotated beam/column OBBs, and single-source declarative IRC rules with the rest of the MEP stack.
 
 > [!NOTE]
-> **Active Iteration:** Verified with `104 / 104` deterministic unit tests (`1,493` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House alongside Plumbing, HVAC, and Electrical). I am still actively expanding framing edge cases and connector details across complex multi-roof architectures.
+> **Active Iteration:** Verified with `105 / 105` deterministic unit tests (`1,497` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House alongside Plumbing, HVAC, and Electrical). I am still actively expanding framing edge cases and connector details across complex multi-roof architectures.
 
 ## 4-Trade Coordinated Cutaway (Shared `@kruschdev/pascal-mep-kernel`)
 
@@ -21,23 +21,23 @@ Watch the full two-story Aymeric House finished-to-cutaway walkthrough (Structur
 
 ## Walkthrough Video (Recorded Live in Pascal Editor)
 
-![Live Pascal Editor Walkthrough: One-Click IRC/NDS Auto-Frame on the American Craftsman Bungalow Community Home (1,780 sq ft), Live Switch from Stick Rafters to Prefab Fink W-Trusses, Structural Layer Peeling, Quick-Place Steel HSS Column, HDU5 Hold-Down & Firestop, and Split-Pane 7-Tab Engineering Schedule & Priced BOM](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.0/demo-walkthrough.gif)
+![Live Pascal Editor Walkthrough: One-Click IRC/NDS Auto-Frame on the American Craftsman Bungalow Community Home (1,780 sq ft), Live Switch from Stick Rafters to Prefab Fink W-Trusses, Structural Layer Peeling, Quick-Place Steel HSS Column, HDU5 Hold-Down & Firestop, and Split-Pane 7-Tab Engineering Schedule & Priced BOM](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.1/demo-walkthrough.gif)
 
-**[Watch Full 720p HD Walkthrough Video Recorded in Pascal Editor (`assets/demo-walkthrough.mp4`)](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.0/demo-walkthrough.mp4)**
+**[Watch Full 720p HD Walkthrough Video Recorded in Pascal Editor (`assets/demo-walkthrough.mp4`)](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.1/demo-walkthrough.mp4)**
 
 ## Showcase Gallery
 
-![4-Panel 3D Structural Assembly Cutaways: Wall Framing & Window Header (IRC R602.7), TJI I-Joist & LVL Girder Floor System (IRC R502), Fink Roof Truss & H2.5A Hurricane Ties (IRC R802.10), and Seismic Braced Shear Wall with Dual HDU5 Hold-Downs & BP3x3 Washers (IRC R602.10)](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.0/demo-structural-cutaways.png)
+![4-Panel 3D Structural Assembly Cutaways: Wall Framing & Window Header (IRC R602.7), TJI I-Joist & LVL Girder Floor System (IRC R502), Fink Roof Truss & H2.5A Hurricane Ties (IRC R802.10), and Seismic Braced Shear Wall with Dual HDU5 Hold-Downs & BP3x3 Washers (IRC R602.10)](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.1/demo-structural-cutaways.png)
 
-![Full-Building 3D Stick-Rafter Structural Framing Skeleton with LVL Ridge Beam, Framing X-Ray Cutaway, and Engineered Headers](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.0/demo-stick-rafter.png)
+![Full-Building 3D Stick-Rafter Structural Framing Skeleton with LVL Ridge Beam, Framing X-Ray Cutaway, and Engineered Headers](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.1/demo-stick-rafter.png)
 
-![Prefab Fink W-Truss Roof System with Galvanized Steel Gusset Connector Plates, Gable Rake Studs, and Framing X-Ray](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.0/demo-fink-truss.png)
+![Prefab Fink W-Truss Roof System with Galvanized Steel Gusset Connector Plates, Gable Rake Studs, and Framing X-Ray](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.1/demo-fink-truss.png)
 
-![Wall Framing Close-Up: Pressure-Treated Mudsills Cut at Doors, Double Top Plates, 3-Stud Corners, King/Jack Studs, Engineered LVL Headers, Double Window Sills, and Bounded Cripples](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.0/demo-walls-headers.png)
+![Wall Framing Close-Up: Pressure-Treated Mudsills Cut at Doors, Double Top Plates, 3-Stud Corners, King/Jack Studs, Engineered LVL Headers, Double Window Sills, and Bounded Cripples](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.1/demo-walls-headers.png)
 
-![Split-Pane Pascal Editor 3D Framing X-Ray Viewport and Live Populated 7-Tab Structural Engineering Schedule](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.0/demo-structural-schedule.png)
+![Split-Pane Pascal Editor 3D Framing X-Ray Viewport and Live Populated 7-Tab Structural Engineering Schedule](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.1/demo-structural-schedule.png)
 
-![62 Clean-Room MIT Structural CAD Models (.glb): Built-Up, LSL, LVL, PSL, Glulam, Flitch & Steel W-Beams, TJI I-Joists, Prefab Trusses, Columns & Footings, 47 Simpson-Class Connectors, Fire Blocking & Structural Assembly Cutaways](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.0/cad-material-catalog.png)
+![62 Clean-Room MIT Structural CAD Models (.glb): Built-Up, LSL, LVL, PSL, Glulam, Flitch & Steel W-Beams, TJI I-Joists, Prefab Trusses, Columns & Footings, 47 Simpson-Class Connectors, Fire Blocking & Structural Assembly Cutaways](https://github.com/kruschdev/pascal-plugin-structural/releases/download/v0.2.1/cad-material-catalog.png)
 
 ### 62-Model Clean-Room MIT CAD Library (7 Categories)
 
@@ -120,7 +120,7 @@ setPluginDiscovery(async () => [structuralRenderPlugin])
 
 ```bash
 bun install
-bun run check          # tsc --noEmit + bun test src (104/104 tests) + 5/5 entry gates + dist/ build + Turbopack chunk gate
+bun run check          # tsc --noEmit + bun test src (105/105 tests) + 5/5 entry gates + dist/ build + Turbopack chunk gate
 bun run export:cad     # Export all 62 clean-room .glb structural CAD models + catalog.json to assets/cad/
 bun scripts/render-cad-thumbnails.ts     # Re-render all 62 studio thumbnails + 6x11 contact sheet
 bun scripts/render-structural-cutaways.ts # Re-render 4-panel 3D structural assembly cutaways

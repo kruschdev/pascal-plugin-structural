@@ -155,19 +155,21 @@ try {
   // Dismiss the "Pan / Rotate / Zoom" hint pill if present (run AFTER canvas & rail finish hydrating)
   await page
     .evaluate(() => {
-      const divs = Array.from(document.querySelectorAll('div'))
-      const pill = divs.find((d) => {
-        const t = d.innerText ?? ''
-        return t.includes('Pan') && t.includes('Rotate') && t.includes('Zoom') && t.length < 150 && d.querySelector('button')
-      })
-      if (pill) {
-        const btns = Array.from(pill.querySelectorAll('button'))
-        const closeBtn = btns[btns.length - 1]
-        if (closeBtn) closeBtn.click()
+      const btns = Array.from(document.querySelectorAll('button'))
+      for (const b of btns) {
+        const parentText = b.parentElement?.innerText ?? ''
+        const grandText = b.parentElement?.parentElement?.innerText ?? ''
+        if (
+          (parentText.includes('Pan') && parentText.includes('Rotate') && parentText.includes('Zoom')) ||
+          (grandText.includes('Pan') && grandText.includes('Rotate') && grandText.includes('Zoom') && grandText.length < 180)
+        ) {
+          b.click()
+          break
+        }
       }
     })
     .catch(() => {})
-  await new Promise((r) => setTimeout(r, 500))
+  await new Promise((r) => setTimeout(r, 600))
 
   // Open Structural rail panel
   let structuralPanelOpen = false
@@ -266,6 +268,8 @@ try {
     await new Promise((r) => setTimeout(r, 50))
   }
   await page.mouse.up({ button: 'right' })
+  // Move pointer off the 3D canvas so no stray room hover tooltip sits on top of the floorplan at 0:00
+  await page.mouse.move(12, 12)
   await new Promise((r) => setTimeout(r, 800))
 
   const ffmpegProc = Bun.spawn(
@@ -471,9 +475,9 @@ try {
     await page.mouse.up({ button })
   }
 
-  // ─── CHAPTER 1: Craftsman 32x24 House -> One-Click IRC/NDS Auto-Frame (Stick Rafter) ──
+  // ─── CHAPTER 1: American Craftsman Bungalow -> One-Click IRC/NDS Auto-Frame (Stick Rafter) ──
   console.log('Recording Chapter 1: One-Click IRC/NDS Auto-Frame (2x6 DF-L #2, TJI I-Joist, Stick Rafter)...')
-  await setBanner('1 / 5 · Craftsman 32x24 House · Ready for One-Click IRC / AWC NDS Auto-Frame')
+  await setBanner('1 / 5 · American Craftsman Bungalow (1,780 sq ft) · Ready for One-Click IRC / AWC NDS Auto-Frame')
   await captureFrames(16, 80, '01_before_autoframe', true)
 
   await setSelectByLabel('Wall Framing', '2x6', 0)
@@ -539,8 +543,8 @@ try {
   await smoothClickButton('Firestop', true, 3, 14, '04c_firestop_on')
 
   // Restore Roof layer and briefly show Finished View -> Framing X-Ray toggle
-  await smoothClickButton('Roof', true, 3, 8)
   await setBanner('3 / 5 · One-Click Architectural Finished View <-> Engineering Framing X-Ray')
+  await smoothClickButton('Roof', true, 3, 8)
   await smoothClickButton('Finished View', true, 3, 10, '04d_finished_view')
   await smoothClickButton('Framing X-Ray', true, 3, 10)
 
@@ -554,7 +558,16 @@ try {
   // ─── CHAPTER 4: Split-Pane 7-Tab Structural Engineering Schedule ────────────
   console.log('Recording Chapter 4: Split-Pane Structural Engineering Schedule...')
   await setBanner('4 / 5 · Opening Split-Pane Structural Engineering Schedule Beside 3D Framing X-Ray')
-  await smoothClickButton('Schedule & Audit', false, 5, 14)
+  await smoothClickButton('Schedule & Audit', false, 4, 4)
+
+  // Wait for the Split-Pane Structural Engineering Schedule to hydrate (eliminates blank "Loading..." flash)
+  for (let w = 0; w < 30; w++) {
+    const ready = await page
+      .evaluate(() => document.body.innerText.includes('Structural Engineering Schedule'))
+      .catch(() => false)
+    if (ready) break
+    await new Promise((r) => setTimeout(r, 200))
+  }
 
   // Collapse the Structural rail so 3D Framing X-Ray + 7-Tab Schedule fill the full widescreen
   const closeRailBtn = await findButtonRect('Close panel', true)
