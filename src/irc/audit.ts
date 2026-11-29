@@ -15,7 +15,7 @@ import {
   segmentIntersectsOrientedPrismY,
 } from '@kruschdev/pascal-mep-kernel'
 import { deriveRequiredFirestops, isApprovedFirestopMaterial } from './fireblocking'
-import { traceStructuralLoadPaths } from './load-path'
+import { resolvesToValidLowerColumn, traceStructuralLoadPaths } from './load-path'
 import {
   IRC_ROOF_ENVELOPE_THRESHOLDS,
   IRC_WIND_SEISMIC_THRESHOLDS,
@@ -212,19 +212,28 @@ export function auditStructuralScene(
   for (const beam of beams) {
     const start = (beam.start as Vec2 | undefined) ?? [0, 0]
     const end = (beam.end as Vec2 | undefined) ?? [1, 0]
-    const spanFt = Math.max(1, Math.hypot(end[0] - start[0], end[1] - start[1]) * METERS_TO_FEET)
+    const rawSpanM = Math.hypot(end[0] - start[0], end[1] - start[1])
+    const spanFt = Number.isFinite(rawSpanM) ? Math.max(1, rawSpanM * METERS_TO_FEET) : 1
     const family = (beam.beamType as BeamMaterialFamily | undefined) ?? 'lvl'
-    const widthIn = typeof beam.widthIn === 'number' ? beam.widthIn : 3.5
-    const depthIn = typeof beam.depthIn === 'number' ? beam.depthIn : 11.875
+    const widthIn = typeof beam.widthIn === 'number' && Number.isFinite(beam.widthIn) && beam.widthIn > 0 ? beam.widthIn : 3.5
+    const depthIn = typeof beam.depthIn === 'number' && Number.isFinite(beam.depthIn) && beam.depthIn > 0 ? beam.depthIn : 11.875
     const role = (beam.role as BeamRole | undefined) ?? 'header'
-    const tribFt = typeof beam.tributaryWidthFt === 'number' ? beam.tributaryWidthFt : 10
+    const isRoofRole =
+      role === 'ridge-beam' ||
+      role === 'hip-beam' ||
+      role === 'valley-beam' ||
+      role === 'porch-beam'
+    const tribFt =
+      typeof beam.tributaryWidthFt === 'number' && Number.isFinite(beam.tributaryWidthFt) && beam.tributaryWidthFt > 0
+        ? beam.tributaryWidthFt
+        : 10
 
     const entry = resolveBeamCatalogEntry({
       designation: typeof beam.designation === 'string' ? beam.designation : undefined,
       family,
       widthIn,
       depthIn,
-      plyCount: typeof beam.plyCount === 'number' ? beam.plyCount : undefined,
+      plyCount: typeof beam.plyCount === 'number' && Number.isFinite(beam.plyCount) ? beam.plyCount : undefined,
     })
 
     const nodeDesign = designForNode(beam)
@@ -232,11 +241,24 @@ export function auditStructuralScene(
       spanFt,
       tributaryWidthFt: tribFt,
       role,
-      liveLoadPsf: typeof beam.liveLoadPsf === 'number' ? beam.liveLoadPsf : nodeDesign.floorLiveLoadPsf,
-      deadLoadPsf: typeof beam.deadLoadPsf === 'number' ? beam.deadLoadPsf : nodeDesign.floorDeadLoadPsf,
-      snowLoadPsf: typeof beam.snowLoadPsf === 'number' ? beam.snowLoadPsf : nodeDesign.groundSnowPsf,
+      liveLoadPsf:
+        typeof beam.liveLoadPsf === 'number' && Number.isFinite(beam.liveLoadPsf) && beam.liveLoadPsf >= 0
+          ? beam.liveLoadPsf
+          : isRoofRole
+            ? nodeDesign.roofLiveLoadPsf
+            : nodeDesign.floorLiveLoadPsf,
+      deadLoadPsf:
+        typeof beam.deadLoadPsf === 'number' && Number.isFinite(beam.deadLoadPsf) && beam.deadLoadPsf >= 0
+          ? beam.deadLoadPsf
+          : isRoofRole
+            ? nodeDesign.roofDeadLoadPsf
+            : nodeDesign.floorDeadLoadPsf,
+      snowLoadPsf:
+        typeof beam.snowLoadPsf === 'number' && Number.isFinite(beam.snowLoadPsf) && beam.snowLoadPsf >= 0
+          ? beam.snowLoadPsf
+          : nodeDesign.groundSnowPsf,
       species: typeof beam.species === 'string' ? (beam.species as StructuralDesignParams['species']) : nodeDesign.species,
-      storiesSupported: nodeDesign.storiesAbove,
+      storiesSupported: isRoofRole ? 0 : nodeDesign.storiesAbove,
     })
 
     if (!check.passes) {
@@ -250,7 +272,12 @@ export function auditStructuralScene(
       })
     }
 
-    const actualBearingIn = typeof beam.bearingLengthIn === 'number' ? beam.bearingLengthIn : 1.5
+    const actualBearingIn =
+      typeof beam.bearingLengthIn === 'number' && Number.isFinite(beam.bearingLengthIn)
+        ? beam.bearingLengthIn
+        : beam.bearingLengthIn !== undefined
+          ? 0
+          : 1.5
     if (actualBearingIn < check.requiredBearingIn - IRC_WIND_SEISMIC_THRESHOLDS.minBearingToleranceIn) {
       push({
         severity: 'error',
@@ -262,7 +289,12 @@ export function auditStructuralScene(
       })
     }
 
-    const actualJacks = typeof beam.jackStudsEachEnd === 'number' ? beam.jackStudsEachEnd : 1
+    const actualJacks =
+      typeof beam.jackStudsEachEnd === 'number' && Number.isFinite(beam.jackStudsEachEnd)
+        ? beam.jackStudsEachEnd
+        : beam.jackStudsEachEnd !== undefined
+          ? 0
+          : 1
     if (role === 'header' && actualJacks < check.jackStudsEachEnd) {
       push({
         severity: 'error',
@@ -278,8 +310,18 @@ export function auditStructuralScene(
   // 2. Audit actual placed column buckling capacity & spread footings
   for (const col of columns) {
     const colDesign = designForNode(col)
-    const axial = typeof col.axialLoadLbs === 'number' ? col.axialLoadLbs : 4500
-    const heightFt = (typeof col.heightM === 'number' ? col.heightM : 2.74) * METERS_TO_FEET
+    const axial =
+      col.axialLoadLbs === undefined
+        ? 4500
+        : typeof col.axialLoadLbs === 'number' && Number.isFinite(col.axialLoadLbs) && col.axialLoadLbs >= 0
+          ? col.axialLoadLbs
+          : Number.NaN
+    const heightFt =
+      col.heightM === undefined
+        ? 2.74 * METERS_TO_FEET
+        : typeof col.heightM === 'number' && Number.isFinite(col.heightM) && col.heightM > 0
+          ? col.heightM * METERS_TO_FEET
+          : Number.NaN
     const colCheck = checkColumnEntry({
       designation: typeof col.designation === 'string' ? col.designation : undefined,
       columnType: col.columnType as ColumnType | undefined,
@@ -292,26 +334,27 @@ export function auditStructuralScene(
     })
 
     if (!colCheck.passes) {
+      const displayH = Number.isFinite(heightFt) ? `${heightFt.toFixed(1)} ft` : 'invalid height'
+      const displayAxial = Number.isFinite(axial) ? `${axial} lbs` : 'invalid load'
       push({
         severity: 'error',
         category: 'column-footing',
         codeRef: colCheck.codeRef,
         nodeId: col.id,
-        message: `Column "${col.name ?? col.id}" (${colCheck.entry.designation}, ${heightFt.toFixed(1)} ft) is overstressed under ${axial} lbs (allowable ${colCheck.allowableAxialLbs} lbs, ${Math.round(colCheck.utilization * 100)}%).`,
+        message: `Column "${col.name ?? col.id}" (${colCheck.entry.designation}, ${displayH}) is overstressed / fails slenderness under ${displayAxial} (allowable ${colCheck.allowableAxialLbs} lbs, ${Math.round(colCheck.utilization * 100)}%).`,
         remediation: 'Upsize column section (e.g., 6x6 DF-L, 5-1/4" PSL, or Steel HSS 4x4x1/4).',
       })
     }
 
-    const targetId = typeof col.transfersToNodeId === 'string' ? col.transfersToNodeId : ''
-    const stacksToLowerCol = Boolean(
-      targetId &&
-        targetId !== col.id &&
-        !targetId.startsWith('footing_') &&
-        !targetId.startsWith('footing:') &&
-        nodes[targetId]?.type === 'structural:column',
-    )
-    const actualFootingW = typeof col.footingWidthIn === 'number' ? col.footingWidthIn : 0
-    const actualFootingD = typeof col.footingDepthIn === 'number' ? col.footingDepthIn : 0
+    const stacksToLowerCol = resolvesToValidLowerColumn(nodes, col)
+    const actualFootingW =
+      typeof col.footingWidthIn === 'number' && Number.isFinite(col.footingWidthIn) && col.footingWidthIn > 0
+        ? col.footingWidthIn
+        : 0
+    const actualFootingD =
+      typeof col.footingDepthIn === 'number' && Number.isFinite(col.footingDepthIn) && col.footingDepthIn > 0
+        ? col.footingDepthIn
+        : 0
     if (!stacksToLowerCol) {
       if (actualFootingW <= 0) {
         push({
@@ -328,7 +371,7 @@ export function auditStructuralScene(
           category: 'column-footing',
           codeRef: 'IRC R403.1',
           nodeId: col.id,
-          message: `Column "${col.name ?? col.id}" pad footing (${actualFootingW}" sq x ${actualFootingD || 0}" deep) is undersized for ${axial} lbs on ${colDesign.soilBearingPsf} psf soil (needs ${colCheck.footingWidthIn}"x${colCheck.footingWidthIn}"x${colCheck.footingDepthIn}").`,
+          message: `Column "${col.name ?? col.id}" pad footing (${actualFootingW}" sq x ${actualFootingD || 0}" deep) is undersized for ${colCheck.axialLoadLbs} lbs on ${colDesign.soilBearingPsf} psf soil (needs ${colCheck.footingWidthIn}"x${colCheck.footingWidthIn}"x${colCheck.footingDepthIn}").`,
           remediation: `Enlarge footing to ${colCheck.footingWidthIn}"x${colCheck.footingWidthIn}"x${colCheck.footingDepthIn}" with ${colCheck.footingRebar}.`,
         })
       }
@@ -356,7 +399,7 @@ export function auditStructuralScene(
   for (const fs of firestops) {
     const kind = fs.firestopKind as FirestopKind | undefined
     const mat = fs.material as FirestopMaterial | undefined
-    if (!kind || !(kind in FIRESTOP_RULES)) {
+    if (!kind || !Object.prototype.hasOwnProperty.call(FIRESTOP_RULES, kind)) {
       push({
         severity: 'error',
         category: 'fire-blocking',
@@ -477,14 +520,38 @@ export function auditStructuralScene(
 
     for (const req of requiredFs) {
       const reqMid = midOf(req.start, req.end)
+      const sameWallSameElevCount = req.hostWallId
+        ? requiredFs.filter(
+            (r) =>
+              r.firestopKind === req.firestopKind &&
+              r.hostWallId === req.hostWallId &&
+              Math.abs(r.elevationY - req.elevationY) <= 0.75,
+          ).length
+        : 0
       const matched = lvlValidFirestops.some((fs) => {
         if (fs.firestopKind !== req.firestopKind) return false
-        const elevDiff = Math.abs((typeof fs.elevationY === 'number' ? fs.elevationY : req.elevationY) - req.elevationY)
+        if (
+          fs.elevationY !== undefined &&
+          (typeof fs.elevationY !== 'number' || !Number.isFinite(fs.elevationY))
+        ) {
+          return false
+        }
+        const elevDiff = Math.abs(
+          (typeof fs.elevationY === 'number' ? fs.elevationY : req.elevationY) - req.elevationY,
+        )
         if (elevDiff > 0.75) return false
-        if (req.hostWallId && fs.hostWallId) return fs.hostWallId === req.hostWallId
         const fsStart = (fs.start as Vec2 | undefined) ?? [0, 0]
         const fsEnd = (fs.end as Vec2 | undefined) ?? fsStart
         const distToSeg = distancePointToSegment2D(reqMid[0], reqMid[1], fsStart[0], fsStart[1], fsEnd[0], fsEnd[1])
+        if (!Number.isFinite(distToSeg)) return false
+        if (req.hostWallId && fs.hostWallId) {
+          if (fs.hostWallId !== req.hostWallId) return false
+          if (distToSeg <= 1.25) return true
+          if (req.firestopKind === 'wall-vertical-10ft' && sameWallSameElevCount === 1) {
+            return true
+          }
+          return false
+        }
         if (req.penetratingNodeId && fs.penetratingNodeId) {
           return fs.penetratingNodeId === req.penetratingNodeId && distToSeg <= 1.25
         }
@@ -510,7 +577,11 @@ export function auditStructuralScene(
   }
 
   // 5. Continuous gravity & uplift load-path + IRC R602.10 Braced Wall Lines
-  const lp = traceStructuralLoadPaths({ nodes, design })
+  const lpDesign: Partial<StructuralDesignParams> =
+    designOverride?.storiesAbove !== undefined
+      ? design
+      : { ...design, storiesAbove: undefined }
+  const lp = traceStructuralLoadPaths({ nodes, design: lpDesign })
   for (const link of lp.gravityLinks) {
     if (!link.continuous || link.issue) {
       push({

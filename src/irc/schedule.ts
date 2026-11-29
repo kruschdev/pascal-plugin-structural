@@ -80,6 +80,30 @@ export type StructuralSchedulePack = {
   bom: StructuralBomSummary
 }
 
+function finiteNum(v: unknown, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  return Number.isFinite(n) ? n : fallback
+}
+
+function safePosNum(v: unknown, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  return Number.isFinite(n) && n > 0 ? n : fallback
+}
+
+function safeNonNegNum(v: unknown, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+
+function safeVec2(v: unknown, fallback: Vec2): Vec2 {
+  if (Array.isArray(v) && v.length >= 2) {
+    const x = Number(v[0])
+    const z = Number(v[1])
+    if (Number.isFinite(x) && Number.isFinite(z)) return [x, z]
+  }
+  return fallback
+}
+
 export function generateStructuralSchedulePack(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   designOverride?: Partial<StructuralDesignParams>,
@@ -96,11 +120,14 @@ export function generateStructuralSchedulePack(
   const beams: BeamScheduleRow[] = all
     .filter((n) => n.type === 'structural:beam')
     .map((b, idx) => {
-      const s = (b.start as Vec2 | undefined) ?? [0, 0]
-      const e = (b.end as Vec2 | undefined) ?? [1, 0]
-      const spanFt = Number((Math.hypot(e[0] - s[0], e[1] - s[1]) * METERS_TO_FEET).toFixed(2))
+      const s = safeVec2(b.start, [0, 0])
+      const e = safeVec2(b.end, [1, 0])
+      const rawSpan = Math.hypot(e[0] - s[0], e[1] - s[1]) * METERS_TO_FEET
+      const spanFt = Number((Number.isFinite(rawSpan) ? rawSpan : 0).toFixed(2))
       const role = String(b.role ?? 'header')
       const prefix = role === 'header' ? 'H' : role === 'ridge-beam' ? 'RB' : 'B'
+      const widthIn = safePosNum(b.widthIn, 3.5)
+      const depthIn = safePosNum(b.depthIn, 11.875)
       return {
         id: b.id,
         mark: `${prefix}-${idx + 1}`,
@@ -108,32 +135,43 @@ export function generateStructuralSchedulePack(
         beamType: String(b.beamType ?? 'lvl'),
         designation: String(b.designation ?? 'Engineered Beam'),
         spanFt,
-        plyCount: Number(b.plyCount ?? 1),
-        sizeIn: `${b.widthIn ?? 3.5}" x ${b.depthIn ?? 11.875}"`,
+        plyCount: Math.max(1, Math.round(safePosNum(b.plyCount, 1))),
+        sizeIn: `${widthIn}" x ${depthIn}"`,
         mountStyle: String(b.mountStyle ?? 'flush'),
-        bearingIn: Number(b.bearingLengthIn ?? 1.5),
-        jackStudsEachEnd: Number(b.jackStudsEachEnd ?? 1),
-        endReactionLbs: Number(b.endReactionLbs ?? 0),
+        bearingIn: safeNonNegNum(b.bearingLengthIn, 1.5),
+        jackStudsEachEnd: Math.max(0, Math.round(safeNonNegNum(b.jackStudsEachEnd, 1))),
+        endReactionLbs: Math.round(safeNonNegNum(b.endReactionLbs, 0)),
       }
     })
 
   const columns: ColumnScheduleRow[] = all
     .filter((n) => n.type === 'structural:column')
     .map((c, idx) => {
-      const fw = typeof c.footingWidthIn === 'number' ? c.footingWidthIn : 24
-      const fd = typeof c.footingDepthIn === 'number' ? c.footingDepthIn : 12
+      const fw =
+        c.footingWidthIn === undefined
+          ? 24
+          : typeof c.footingWidthIn === 'number' && Number.isFinite(c.footingWidthIn)
+            ? c.footingWidthIn
+            : 0
+      const fd =
+        c.footingDepthIn === undefined
+          ? 12
+          : typeof c.footingDepthIn === 'number' && Number.isFinite(c.footingDepthIn)
+            ? c.footingDepthIn
+            : 0
       const rebar = String(c.footingRebar ?? '(4) #4 EW')
       const footingCallout =
         fw <= 0 || fd <= 0
           ? 'Transfers to lower column'
           : `${fw}"x${fw}"x${fd}" (${rebar})`
+      const heightM = safePosNum(c.heightM, 2.74)
       return {
         id: c.id,
         mark: `C-${idx + 1}`,
         columnType: String(c.columnType ?? 'wood-solid'),
         designation: String(c.designation ?? '6x6 DF-L #2'),
-        heightFt: Number(((typeof c.heightM === 'number' ? c.heightM : 2.74) * METERS_TO_FEET).toFixed(2)),
-        axialLoadLbs: Number(c.axialLoadLbs ?? 0),
+        heightFt: Number((heightM * METERS_TO_FEET).toFixed(2)),
+        axialLoadLbs: Math.round(safeNonNegNum(c.axialLoadLbs, 0)),
         hasSquashBlocks: Boolean(c.hasSquashBlocks),
         footingCallout,
       }
@@ -142,7 +180,7 @@ export function generateStructuralSchedulePack(
   const conMap = new Map<string, number>()
   for (const c of all.filter((n) => n.type === 'structural:connector')) {
     const sku = String(c.sku ?? 'H2.5A')
-    conMap.set(sku, (conMap.get(sku) ?? 0) + Math.max(1, Number(c.quantity ?? 1)))
+    conMap.set(sku, (conMap.get(sku) ?? 0) + Math.max(1, Math.round(safePosNum(c.quantity, 1))))
   }
   const connectors: ConnectorScheduleRow[] = [...conMap.entries()].map(([sku, qty]) => {
     const cat = getConnectorBySku(sku)
@@ -161,10 +199,11 @@ export function generateStructuralSchedulePack(
   const firestops: FirestopScheduleRow[] = all
     .filter((n) => n.type === 'structural:firestop')
     .map((f) => {
-      const s = (f.start as Vec2 | undefined) ?? [0, 0]
-      const e = (f.end as Vec2 | undefined) ?? [1, 0]
-      const lenFt = Number((Math.hypot(e[0] - s[0], e[1] - s[1]) * METERS_TO_FEET).toFixed(1))
-      const elevFt = Number(((typeof f.elevationY === 'number' ? f.elevationY : 0) * METERS_TO_FEET).toFixed(1))
+      const s = safeVec2(f.start, [0, 0])
+      const e = safeVec2(f.end, [1, 0])
+      const rawLen = Math.hypot(e[0] - s[0], e[1] - s[1]) * METERS_TO_FEET
+      const lenFt = Number((Number.isFinite(rawLen) ? rawLen : 0).toFixed(1))
+      const elevFt = Number((finiteNum(f.elevationY, 0) * METERS_TO_FEET).toFixed(1))
       return {
         id: f.id,
         firestopKind: String(f.firestopKind ?? 'wall-vertical-10ft'),

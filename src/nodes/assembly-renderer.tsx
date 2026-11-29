@@ -22,7 +22,6 @@ import {
   resolveNodeLevelId,
   shouldAdoptWallLessRoofLevel,
 } from '../irc/tables'
-import { useStructuralUi } from '../ui/store'
 import type { StructuralAssemblyNode } from './assembly'
 
 /**
@@ -168,16 +167,10 @@ function disposeSkeletonGroup(group: Group): void {
 
 export function StructuralAssemblyRenderer({ node }: { node: StructuralAssemblyNode }) {
   const assembly = node as unknown as SceneNodeLike
-  const xrayHiddenNodeIds = useStructuralUi((s) => s.xrayHiddenNodeIds)
-  const xrayHiddenIds = useMemo(
-    () => (xrayHiddenNodeIds.length > 0 ? new Set(xrayHiddenNodeIds) : undefined),
-    [xrayHiddenNodeIds],
-  )
   const fingerprint = useScene((s) =>
     computeSkeletonFingerprint(
       assembly,
       s.nodes as unknown as Readonly<Record<string, SceneNodeLike>>,
-      xrayHiddenIds,
     ),
   )
 
@@ -187,9 +180,8 @@ export function StructuralAssemblyRenderer({ node }: { node: StructuralAssemblyN
     return buildBuildingSkeletonGroup({
       assembly,
       nodes: latestNodes,
-      xrayHiddenIds,
     })
-  }, [node.visible, fingerprint, xrayHiddenIds])
+  }, [node.visible, fingerprint])
 
   useEffect(() => {
     return () => {

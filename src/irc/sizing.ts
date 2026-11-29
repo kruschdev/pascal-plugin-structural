@@ -70,6 +70,14 @@ export type BeamCheckResult = {
   warnings: string[]
 }
 
+function posFiniteOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback
+}
+
+function nonNegFiniteOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback
+}
+
 /**
  * Evaluate a specific beam entry under uniform + mid-span point loads (ASD).
  */
@@ -77,18 +85,19 @@ export function checkBeamEntry(
   entry: BeamCatalogEntry,
   input: BeamSizingInput,
 ): BeamCheckResult {
-  const spanFt = Math.max(1, input.spanFt)
+  const spanFt = Math.max(1, posFiniteOr(input.spanFt, 1))
   const spanIn = spanFt * 12
-  const species = input.species ?? DEFAULT_DESIGN_PARAMS.species
+  const species =
+    input.species && Object.prototype.hasOwnProperty.call(SPECIES_PROPERTIES, input.species)
+      ? input.species
+      : DEFAULT_DESIGN_PARAMS.species
   const sp = SPECIES_PROPERTIES[species]
 
   // Adjust dimensional built-up catalog values (baselined to DF-L #2 w/ NDS Table 4A Cf) for selected species.
   // Southern Yellow Pine #2 uses NDS Table 4B size-specific Fb values (no separate Cf multiplier).
   const isDim = entry.family === 'dimensional-built-up'
   const dfl = SPECIES_PROPERTIES['df-l-2']
-  const dflRefFb = entry.id.startsWith('custom-')
-    ? dfl.fbPsi
-    : dfl.fbPsi * getDimensionalCf(entry.depthIn)
+  const dflRefFb = dfl.fbPsi * getDimensionalCf(entry.depthIn)
   const fbScale = isDim
     ? species === 'syp-2'
       ? getSypNo2FbPsi(entry.depthIn) / dflRefFb
@@ -103,31 +112,36 @@ export function checkBeamEntry(
     input.role === 'valley-beam' ||
     input.role === 'porch-beam'
   const isHeader = input.role === 'header'
-  const snowPsf = Math.max(0, input.snowLoadPsf ?? (isRoof ? 30 : 0))
-  const stories = input.storiesSupported ?? 0
+  const snowPsf = nonNegFiniteOr(input.snowLoadPsf, isRoof ? 30 : 0)
+  const stories =
+    typeof input.storiesSupported === 'number' && Number.isFinite(input.storiesSupported)
+      ? Math.max(0, Math.min(2, Math.round(input.storiesSupported)))
+      : 0
+  const hasExplicitLive = typeof input.liveLoadPsf === 'number' && Number.isFinite(input.liveLoadPsf) && input.liveLoadPsf >= 0
+  const inputLive = hasExplicitLive ? input.liveLoadPsf! : undefined
   let livePsf: number
   if (isRoof) {
-    livePsf = Math.max(input.liveLoadPsf ?? 20, snowPsf)
+    livePsf = Math.max(inputLive ?? 20, snowPsf)
   } else if (isHeader) {
     // Exterior/bearing headers carry roof snow + any floor live loads above
     const baseRoofLive = Math.max(20, snowPsf)
-    const floorLive = input.liveLoadPsf ?? 40
-    livePsf = stories > 0 ? floorLive * stories * 0.85 + baseRoofLive : Math.max(input.liveLoadPsf ?? 20, snowPsf)
+    const floorLive = inputLive ?? 40
+    livePsf = stories > 0 ? floorLive * stories * 0.85 + baseRoofLive : Math.max(inputLive ?? 20, snowPsf)
   } else {
-    livePsf = (input.liveLoadPsf ?? 40) * (1 + stories * 0.85)
+    livePsf = (inputLive ?? 40) * (1 + stories * 0.85)
   }
   const deadPsf = isRoof
-    ? (input.deadLoadPsf ?? 12)
-    : (input.deadLoadPsf ?? 10) * (1 + stories * 0.85)
-  const tribFt = Math.max(1, input.tributaryWidthFt)
+    ? nonNegFiniteOr(input.deadLoadPsf, 12)
+    : nonNegFiniteOr(input.deadLoadPsf, 10) * (1 + stories * 0.85)
+  const tribFt = Math.max(1, posFiniteOr(input.tributaryWidthFt, 1))
 
   const liveLoadPlf = livePsf * tribFt
-  const deadLoadPlf = deadPsf * tribFt + entry.weightPlf
+  const deadLoadPlf = deadPsf * tribFt + nonNegFiniteOr(entry.weightPlf, 0)
   const uniformLoadPlf = liveLoadPlf + deadLoadPlf
-  const pointLoadLbs = Math.max(0, input.pointLoadLbs ?? 0)
+  const pointLoadLbs = nonNegFiniteOr(input.pointLoadLbs, 0)
 
   // NDS 2.3.2 load duration factor: Cd = 1.15 when snow governs on wood roof/header (stories === 0)
-  const snowGoverns = (isRoof || (isHeader && stories === 0)) && snowPsf >= 20 && snowPsf >= (input.liveLoadPsf ?? 0)
+  const snowGoverns = (isRoof || (isHeader && stories === 0)) && snowPsf >= 20 && snowPsf >= (inputLive ?? 0)
   const cdFactor = entry.family === 'steel-w' ? 1.0 : snowGoverns ? 1.15 : 1.0
 
   const momentFtLbs = (uniformLoadPlf * spanFt * spanFt) / 8 + (pointLoadLbs * spanFt) / 4
@@ -239,19 +253,32 @@ export function resolveBeamCatalogEntry(params: {
 
   if (params.designation) {
     const exact = BEAM_CATALOG.find((c) => c.designation === params.designation)
-    if (exact && (!w || Math.abs(exact.widthIn - w) < 0.35) && (!d || Math.abs(exact.depthIn - d) < 0.5)) {
+    if (
+      exact &&
+      (!params.family || exact.family === family) &&
+      (!params.plyCount || !Number.isFinite(params.plyCount) || exact.plyCount === Math.round(params.plyCount)) &&
+      (!w || Math.abs(exact.widthIn - w) < 0.35) &&
+      (!d || Math.abs(exact.depthIn - d) < 0.5)
+    ) {
       return exact
     }
   }
   if (w !== undefined && d !== undefined) {
     const close = BEAM_CATALOG.find(
-      (c) => c.family === family && Math.abs(c.widthIn - w) < 0.35 && Math.abs(c.depthIn - d) < 0.5,
+      (c) =>
+        c.family === family &&
+        (!params.plyCount || !Number.isFinite(params.plyCount) || c.plyCount === Math.round(params.plyCount)) &&
+        Math.abs(c.widthIn - w) < 0.35 &&
+        Math.abs(c.depthIn - d) < 0.5,
     )
     if (close) return close
 
     // Synthesize exact custom section properties matching the family's reference material
+    const plyCount = Math.max(1, Math.round(posFiniteOr(params.plyCount, 1)))
+    const dimFb =
+      SPECIES_PROPERTIES['df-l-2'].fbPsi * getDimensionalCf(d) * (plyCount >= 3 ? 1.15 : 1.0)
     const propsByFamily: Record<BeamMaterialFamily, { fb: number; fv: number; e: number; fcPerp: number; pcf: number; costScale: number }> = {
-      'dimensional-built-up': { fb: 950, fv: 180, e: 1_600_000, fcPerp: 625, pcf: 35, costScale: 0.28 },
+      'dimensional-built-up': { fb: dimFb, fv: 180, e: 1_600_000, fcPerp: 625, pcf: 35, costScale: 0.28 },
       lsl: { fb: 2325, fv: 310, e: 1_550_000, fcPerp: 900, pcf: 44, costScale: 0.45 },
       lvl: { fb: 2600, fv: 285, e: 2_000_000, fcPerp: 750, pcf: 42, costScale: 0.58 },
       psl: { fb: 2850, fv: 290, e: 2_000_000, fcPerp: 750, pcf: 45, costScale: 0.72 },
@@ -259,15 +286,17 @@ export function resolveBeamCatalogEntry(params: {
       flitch: { fb: 3200, fv: 380, e: 3_400_000, fcPerp: 625, pcf: 65, costScale: 1.45 },
       'steel-w': { fb: 30_000, fv: 18_000, e: 29_000_000, fcPerp: 20_000, pcf: 140, costScale: 1.8 },
     }
-    const p = propsByFamily[family]
+    const p = Object.prototype.hasOwnProperty.call(propsByFamily, family)
+      ? propsByFamily[family]
+      : propsByFamily.lvl
     const effArea = family === 'steel-w' ? w * d * 0.16 : w * d
     const sIn3 = family === 'steel-w' ? (w * d * d) / 20 : (w * d * d) / 6
     const iIn4 = family === 'steel-w' ? (w * d * d * d) / 36 : (w * d * d * d) / 12
     return {
       id: `custom-${family}-${w}x${d}`,
-      family,
+      family: Object.prototype.hasOwnProperty.call(propsByFamily, family) ? family : 'lvl',
       designation: params.designation ?? `Custom ${w}"x${d}" ${family.toUpperCase()}`,
-      plyCount: params.plyCount ?? 1,
+      plyCount,
       widthIn: w,
       depthIn: d,
       allowableMomentFtLbs: Math.round((p.fb * sIn3) / 12),
@@ -330,14 +359,23 @@ export function sizeBeamOrHeader(input: BeamSizingInput): BeamCheckResult {
     }
   }
 
-  // Return lowest-utilization candidate from the depth-compliant pool
+  // Return lowest-utilization candidate from the depth-compliant pool (including deflection utilization)
+  const isRoof =
+    input.role === 'ridge-beam' ||
+    input.role === 'hip-beam' ||
+    input.role === 'valley-beam' ||
+    input.role === 'porch-beam'
+  const liveLimitRatio = isRoof ? 240 : 360
+  const totalLimitRatio = isRoof ? 180 : 240
+  const maxBeamUtil = (r: BeamCheckResult): number => {
+    const spanIn = r.spanFt * 12
+    const liveDeflUtil = spanIn > 0 ? r.liveDeflectionIn / (spanIn / liveLimitRatio) : 0
+    const totalDeflUtil = spanIn > 0 ? r.totalDeflectionIn / (spanIn / totalLimitRatio) : 0
+    return Math.max(r.bendingUtilization, r.shearUtilization, liveDeflUtil, totalDeflUtil)
+  }
   const pool = depthFilter([...BEAM_CATALOG])
   const checked = pool.map((c) => checkBeamEntry(c, input))
-  checked.sort(
-    (a, b) =>
-      Math.max(a.bendingUtilization, a.shearUtilization) -
-      Math.max(b.bendingUtilization, b.shearUtilization),
-  )
+  checked.sort((a, b) => maxBeamUtil(a) - maxBeamUtil(b))
   return checked[0]!
 }
 
@@ -632,6 +670,7 @@ export type ColumnSizingResult = {
  * - Wood / PSL / Glulam: AWC NDS 3.7 Cp Euler buckling formula (Le/d <= 50)
  */
 export function calcColumnCapacityLbs(col: ColumnCatalogEntry, unbracedHeightFt: number): number {
+  if (!Number.isFinite(unbracedHeightFt) || unbracedHeightFt < 0) return 0
   const hFt = Math.max(1, unbracedHeightFt)
   if (col.columnType === 'steel-hss' || col.columnType === 'steel-lally') {
     const dMin = Math.min(col.widthIn, col.depthIn)
@@ -647,6 +686,7 @@ export function calcColumnCapacityLbs(col: ColumnCatalogEntry, unbracedHeightFt:
   }
   // NDS 3.7 Cp Euler buckling formula
   const dMin = Math.min(col.widthIn, col.depthIn)
+  if (!Number.isFinite(dMin) || dMin <= 0) return 0
   const leOverD = (hFt * 12) / dMin
   if (leOverD > 50) return 0
   const fcStar = col.fcPsi
@@ -668,21 +708,29 @@ export function resolveColumnCatalogEntry(params: {
   widthIn?: number
   depthIn?: number
 }): ColumnCatalogEntry {
+  const type = params.columnType ?? 'wood-solid'
+  const w = typeof params.widthIn === 'number' && Number.isFinite(params.widthIn) && params.widthIn > 0 ? params.widthIn : undefined
+  const d = typeof params.depthIn === 'number' && Number.isFinite(params.depthIn) && params.depthIn > 0 ? params.depthIn : undefined
   if (params.designation) {
     const exact = COLUMN_CATALOG.find((c) => c.designation === params.designation)
-    if (exact) return exact
+    if (
+      exact &&
+      (!params.columnType || exact.columnType === type) &&
+      (!w || Math.abs(exact.widthIn - w) < 0.35) &&
+      (!d || Math.abs(exact.depthIn - d) < 0.35)
+    ) {
+      return exact
+    }
   }
-  const type = params.columnType ?? 'wood-solid'
-  const w = typeof params.widthIn === 'number' && params.widthIn > 0 ? params.widthIn : undefined
-  const d = typeof params.depthIn === 'number' && params.depthIn > 0 ? params.depthIn : undefined
   if (w !== undefined && d !== undefined) {
     const close = COLUMN_CATALOG.find(
       (c) => c.columnType === type && Math.abs(c.widthIn - w) < 0.35 && Math.abs(c.depthIn - d) < 0.35,
     )
     if (close) return close
+    const isSteel = typeof type === 'string' && type.startsWith('steel')
     const areaIn2 = type === 'steel-hss' ? Math.max(2, (w + d) * 0.45) : type === 'steel-lally' ? Math.max(1.8, w * 0.65) : w * d
-    const fcPsi = type === 'psl' ? 2500 : type === 'glulam' ? 1900 : type.startsWith('steel') ? 30_000 : 1350
-    const eMinPsi = type === 'psl' ? 910_000 : type === 'glulam' ? 850_000 : type.startsWith('steel') ? 29_000_000 : 580_000
+    const fcPsi = type === 'psl' ? 2500 : type === 'glulam' ? 1900 : isSteel ? 30_000 : 1350
+    const eMinPsi = type === 'psl' ? 910_000 : type === 'glulam' ? 850_000 : isSteel ? 29_000_000 : 580_000
     return {
       id: `custom-${type}-${w}x${d}`,
       columnType: type,
@@ -715,23 +763,32 @@ export function checkColumnEntry(params: {
   frostDepthIn?: number
 }): ColumnSizingResult {
   const entry = resolveColumnCatalogEntry(params)
-  const allowableAxialLbs = Math.max(1, calcColumnCapacityLbs(entry, params.unbracedHeightFt))
-  const utilization = Number((params.axialLoadLbs / allowableAxialLbs).toFixed(3))
-  const soil = Math.max(500, params.soilBearingPsf ?? 1500)
+  const heightValid = Number.isFinite(params.unbracedHeightFt) && params.unbracedHeightFt > 0
+  const unbracedHeightFt = heightValid ? params.unbracedHeightFt : 0
+  const axialValid = Number.isFinite(params.axialLoadLbs) && params.axialLoadLbs >= 0
+  const axialLoadLbs = axialValid ? params.axialLoadLbs : 0
+  const rawCap = heightValid ? calcColumnCapacityLbs(entry, unbracedHeightFt) : 0
+  const slendernessFailed = !heightValid || !axialValid || rawCap <= 0
+  const allowableAxialLbs = rawCap > 0 ? rawCap : 0
+  const utilization = slendernessFailed
+    ? 999
+    : Number((axialLoadLbs / allowableAxialLbs).toFixed(3))
+  const soil = Math.max(500, posFiniteOr(params.soilBearingPsf, 1500))
   // Include ~8% footing & column self-weight allowance in spread footing area
-  const reqAreaSqFt = Math.max(4, (params.axialLoadLbs * 1.08) / soil)
+  const reqAreaSqFt = Math.max(4, (axialLoadLbs * 1.08) / soil)
   const sideIn = Math.max(24, Math.ceil((Math.sqrt(reqAreaSqFt) * 12) / 6) * 6)
-  const footingDepthIn = Math.max(10, Math.ceil(sideIn / 3), (params.frostDepthIn ?? 36) > 0 ? 12 : 10)
+  const frostIn = nonNegFiniteOr(params.frostDepthIn, 36)
+  const footingDepthIn = Math.max(10, Math.ceil(sideIn / 3), frostIn > 0 ? 12 : 10)
   const barCount = Math.max(3, Math.ceil(sideIn / 8))
   const footingRebar = `(${barCount}) #4 EW @ bottom (3" clear cover)`
 
   return {
     entry,
-    unbracedHeightFt: params.unbracedHeightFt,
-    axialLoadLbs: Math.round(params.axialLoadLbs),
+    unbracedHeightFt,
+    axialLoadLbs: Math.round(axialLoadLbs),
     allowableAxialLbs,
     utilization,
-    passes: utilization <= 1.0,
+    passes: !slendernessFailed && utilization <= 1.0,
     footingWidthIn: sideIn,
     footingDepthIn,
     footingRebar,
@@ -749,12 +806,14 @@ export function sizeColumnAndFooting(params: {
   frostDepthIn?: number
 }): ColumnSizingResult {
   const {
-    axialLoadLbs,
-    unbracedHeightFt,
+    axialLoadLbs: rawAxial,
+    unbracedHeightFt: rawHeight,
     preferredType,
     soilBearingPsf = 1500,
     frostDepthIn = 36,
   } = params
+  const axialLoadLbs = nonNegFiniteOr(rawAxial, 6000)
+  const unbracedHeightFt = posFiniteOr(rawHeight, 9)
 
   let pool = [...COLUMN_CATALOG]
   if (preferredType) {

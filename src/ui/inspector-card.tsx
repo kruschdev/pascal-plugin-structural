@@ -9,7 +9,7 @@
 
 import type { AnyNode } from '@pascal-app/core'
 import { openEditorView, useScene } from '@pascal-app/editor'
-import { useMemo } from 'react'
+import { useEffect, useMemo } from 'react'
 import { auditStructuralScene } from '../irc/audit'
 import { isApprovedFirestopMaterial } from '../irc/fireblocking'
 import { checkBeamEntry, checkColumnEntry, resolveBeamCatalogEntry } from '../irc/sizing'
@@ -26,35 +26,64 @@ import {
   type StructuralDesignParams,
   type Vec2,
   getConnectorBySku,
+  resolveNodeLevelId,
 } from '../irc/tables'
-import { type StructuralScheduleTab, useStructuralUi } from './store'
-import { STRUCTURAL_SCHEDULE_VIEW_ID } from './structural-panel'
+import { STRUCTURAL_SCHEDULE_VIEW_ID } from '../render'
+import {
+  type StructuralScheduleTab,
+  buildAuditRecord,
+  computeSceneIdentityKey,
+  useStructuralUi,
+} from './store'
 
 export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
   const nodes = useScene((s) => s.nodes) as unknown as Readonly<Record<string, SceneNodeLike>>
   const editedDesignParams = useStructuralUi((s) => s.editedDesignParams)
+  const xrayHiddenNodeIds = useStructuralUi((s) => s.xrayHiddenNodeIds)
+  const lastSceneKey = useStructuralUi((s) => s.lastSceneKey)
+  const syncSceneKey = useStructuralUi((s) => s.syncSceneKey)
   const setActiveTab = useStructuralUi((s) => s.setActiveTab)
 
   const raw = node as unknown as SceneNodeLike | undefined
   const isStructuralNode = Boolean(raw && typeof raw.type === 'string' && raw.type.startsWith('structural:'))
 
+  const sceneKey = useMemo(() => computeSceneIdentityKey(nodes), [nodes])
+  useEffect(() => {
+    if (sceneKey) syncSceneKey(sceneKey)
+  }, [sceneKey, syncSceneKey])
+
+  const isSameScene = !lastSceneKey || !sceneKey || lastSceneKey === sceneKey
+  const effectiveEditedDesignParams = useMemo(
+    () => (isSameScene ? editedDesignParams : {}),
+    [isSameScene, editedDesignParams],
+  )
+  const effectiveXrayHiddenIds = useMemo(
+    () => (isSameScene ? xrayHiddenNodeIds : []),
+    [isSameScene, xrayHiddenNodeIds],
+  )
+  const auditRecord = useMemo(
+    () => buildAuditRecord(nodes, effectiveXrayHiddenIds),
+    [nodes, effectiveXrayHiddenIds],
+  )
   const designOverride = useMemo(
-    () => (Object.keys(editedDesignParams).length > 0 ? editedDesignParams : undefined),
-    [editedDesignParams],
+    () => (Object.keys(effectiveEditedDesignParams).length > 0 ? effectiveEditedDesignParams : undefined),
+    [effectiveEditedDesignParams],
   )
   const design = useMemo(() => {
-    if (!isStructuralNode) return DEFAULT_DESIGN_PARAMS
-    const firstAssembly = Object.values(nodes).find((n) => n.type === 'structural:assembly')
-    const persisted = (firstAssembly?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+    if (!isStructuralNode || !raw) return DEFAULT_DESIGN_PARAMS
+    const allAsm = Object.values(auditRecord).filter((n) => n.type === 'structural:assembly')
+    const nodeLvl = resolveNodeLevelId(auditRecord, raw)
+    const lvlAsm = nodeLvl ? allAsm.find((a) => resolveNodeLevelId(auditRecord, a) === nodeLvl) : undefined
+    const persisted = ((lvlAsm ?? allAsm[0])?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
     return {
       ...DEFAULT_DESIGN_PARAMS,
       ...persisted,
-      ...editedDesignParams,
+      ...effectiveEditedDesignParams,
     }
-  }, [isStructuralNode, nodes, editedDesignParams])
+  }, [isStructuralNode, raw, auditRecord, effectiveEditedDesignParams])
   const audit = useMemo(
-    () => (isStructuralNode ? auditStructuralScene(nodes, designOverride) : null),
-    [isStructuralNode, nodes, designOverride],
+    () => (isStructuralNode ? auditStructuralScene(auditRecord, designOverride) : null),
+    [isStructuralNode, auditRecord, designOverride],
   )
 
   const nodeFindings = useMemo(
@@ -119,37 +148,71 @@ export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
       {raw.type === 'structural:beam' && (() => {
         const start = (raw.start as Vec2 | undefined) ?? [0, 0]
         const end = (raw.end as Vec2 | undefined) ?? [1, 0]
-        const spanFt = Math.max(1, Math.hypot(end[0] - start[0], end[1] - start[1]) * METERS_TO_FEET)
+        const rawSpanM = Math.hypot(end[0] - start[0], end[1] - start[1])
+        const spanFt = Number.isFinite(rawSpanM) ? Math.max(1, rawSpanM * METERS_TO_FEET) : 1
         const family = (raw.beamType as BeamMaterialFamily | undefined) ?? 'lvl'
-        const widthIn = typeof raw.widthIn === 'number' ? raw.widthIn : 3.5
-        const depthIn = typeof raw.depthIn === 'number' ? raw.depthIn : 11.875
+        const widthIn =
+          typeof raw.widthIn === 'number' && Number.isFinite(raw.widthIn) && raw.widthIn > 0 ? raw.widthIn : 3.5
+        const depthIn =
+          typeof raw.depthIn === 'number' && Number.isFinite(raw.depthIn) && raw.depthIn > 0 ? raw.depthIn : 11.875
         const role = (raw.role as BeamRole | undefined) ?? 'header'
-        const tribFt = typeof raw.tributaryWidthFt === 'number' ? raw.tributaryWidthFt : 10
+        const isRoofRole =
+          role === 'ridge-beam' ||
+          role === 'hip-beam' ||
+          role === 'valley-beam' ||
+          role === 'porch-beam'
+        const tribFt =
+          typeof raw.tributaryWidthFt === 'number' && Number.isFinite(raw.tributaryWidthFt) && raw.tributaryWidthFt > 0
+            ? raw.tributaryWidthFt
+            : 10
 
         const entry = resolveBeamCatalogEntry({
           designation: typeof raw.designation === 'string' ? raw.designation : undefined,
           family,
           widthIn,
           depthIn,
-          plyCount: typeof raw.plyCount === 'number' ? raw.plyCount : undefined,
+          plyCount: typeof raw.plyCount === 'number' && Number.isFinite(raw.plyCount) ? raw.plyCount : undefined,
         })
 
         const check = checkBeamEntry(entry, {
           spanFt,
           tributaryWidthFt: tribFt,
           role,
-          liveLoadPsf: typeof raw.liveLoadPsf === 'number' ? raw.liveLoadPsf : design.floorLiveLoadPsf,
-          deadLoadPsf: typeof raw.deadLoadPsf === 'number' ? raw.deadLoadPsf : design.floorDeadLoadPsf,
-          snowLoadPsf: typeof raw.snowLoadPsf === 'number' ? raw.snowLoadPsf : design.groundSnowPsf,
+          liveLoadPsf:
+            typeof raw.liveLoadPsf === 'number' && Number.isFinite(raw.liveLoadPsf) && raw.liveLoadPsf >= 0
+              ? raw.liveLoadPsf
+              : isRoofRole
+                ? design.roofLiveLoadPsf
+                : design.floorLiveLoadPsf,
+          deadLoadPsf:
+            typeof raw.deadLoadPsf === 'number' && Number.isFinite(raw.deadLoadPsf) && raw.deadLoadPsf >= 0
+              ? raw.deadLoadPsf
+              : isRoofRole
+                ? design.roofDeadLoadPsf
+                : design.floorDeadLoadPsf,
+          snowLoadPsf:
+            typeof raw.snowLoadPsf === 'number' && Number.isFinite(raw.snowLoadPsf) && raw.snowLoadPsf >= 0
+              ? raw.snowLoadPsf
+              : design.groundSnowPsf,
           species:
             typeof raw.species === 'string'
               ? (raw.species as StructuralDesignParams['species'])
               : design.species,
-          storiesSupported: design.storiesAbove,
+          storiesSupported: isRoofRole ? 0 : design.storiesAbove,
         })
 
-        const actualJacks = typeof raw.jackStudsEachEnd === 'number' ? raw.jackStudsEachEnd : check.jackStudsEachEnd
-        const actualBearing = typeof raw.bearingLengthIn === 'number' ? raw.bearingLengthIn : check.requiredBearingIn
+        const actualJacks =
+          typeof raw.jackStudsEachEnd === 'number' && Number.isFinite(raw.jackStudsEachEnd)
+            ? raw.jackStudsEachEnd
+            : raw.jackStudsEachEnd !== undefined
+              ? 0
+              : check.jackStudsEachEnd
+        const actualBearing =
+          typeof raw.bearingLengthIn === 'number' && Number.isFinite(raw.bearingLengthIn)
+            ? raw.bearingLengthIn
+            : raw.bearingLengthIn !== undefined
+              ? 0
+              : check.requiredBearingIn
 
         return (
           <>
@@ -181,20 +244,27 @@ export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
 
       {/* structural:column telemetry */}
       {raw.type === 'structural:column' && (() => {
-        const axialLoadLbs = typeof raw.axialLoadLbs === 'number' ? raw.axialLoadLbs : 4500
-        const heightFt = (typeof raw.heightM === 'number' ? raw.heightM : 2.74) * METERS_TO_FEET
+        const axialLoadLbs =
+          typeof raw.axialLoadLbs === 'number' && Number.isFinite(raw.axialLoadLbs) && raw.axialLoadLbs >= 0
+            ? raw.axialLoadLbs
+            : 4500
+        const heightFt =
+          (typeof raw.heightM === 'number' && Number.isFinite(raw.heightM) && raw.heightM > 0 ? raw.heightM : 2.74) *
+          METERS_TO_FEET
         const check = checkColumnEntry({
           designation: typeof raw.designation === 'string' ? raw.designation : undefined,
           columnType: raw.columnType as ColumnType | undefined,
-          widthIn: typeof raw.widthIn === 'number' ? raw.widthIn : undefined,
-          depthIn: typeof raw.depthIn === 'number' ? raw.depthIn : undefined,
+          widthIn: typeof raw.widthIn === 'number' && Number.isFinite(raw.widthIn) ? raw.widthIn : undefined,
+          depthIn: typeof raw.depthIn === 'number' && Number.isFinite(raw.depthIn) ? raw.depthIn : undefined,
           axialLoadLbs,
           unbracedHeightFt: heightFt,
           soilBearingPsf: design.soilBearingPsf,
           frostDepthIn: design.frostDepthIn,
         })
-        const hasFootingW = typeof raw.footingWidthIn === 'number' && raw.footingWidthIn > 0
-        const hasFootingD = typeof raw.footingDepthIn === 'number' && raw.footingDepthIn > 0
+        const hasFootingW =
+          typeof raw.footingWidthIn === 'number' && Number.isFinite(raw.footingWidthIn) && raw.footingWidthIn > 0
+        const hasFootingD =
+          typeof raw.footingDepthIn === 'number' && Number.isFinite(raw.footingDepthIn) && raw.footingDepthIn > 0
         const fw = hasFootingW ? (raw.footingWidthIn as number) : 0
         const fd = hasFootingD ? (raw.footingDepthIn as number) : 0
         const rebar = String(raw.footingRebar ?? check.footingRebar)
@@ -249,14 +319,20 @@ export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
 
       {/* structural:firestop telemetry */}
       {raw.type === 'structural:firestop' && (() => {
-        const kind = (raw.firestopKind as FirestopKind | undefined) ?? 'wall-vertical-10ft'
+        const rawKind = (raw.firestopKind as FirestopKind | undefined) ?? 'wall-vertical-10ft'
+        const kind: FirestopKind = Object.prototype.hasOwnProperty.call(FIRESTOP_RULES, rawKind)
+          ? rawKind
+          : 'wall-vertical-10ft'
         const rule = FIRESTOP_RULES[kind]
         const mat = (raw.material as FirestopMaterial | undefined) ?? rule.defaultMaterial
-        const approved = isApprovedFirestopMaterial(kind, mat)
+        const approved = isApprovedFirestopMaterial(rawKind, mat)
         const start = (raw.start as Vec2 | undefined) ?? [0, 0]
         const end = (raw.end as Vec2 | undefined) ?? [1, 0]
-        const lenFt = Number((Math.hypot(end[0] - start[0], end[1] - start[1]) * METERS_TO_FEET).toFixed(1))
-        const elevFt = Number(((typeof raw.elevationY === 'number' ? raw.elevationY : 0) * METERS_TO_FEET).toFixed(1))
+        const rawLenM = Math.hypot(end[0] - start[0], end[1] - start[1])
+        const lenFt = Number(((Number.isFinite(rawLenM) ? rawLenM : 0) * METERS_TO_FEET).toFixed(1))
+        const elevFt = Number(
+          ((typeof raw.elevationY === 'number' && Number.isFinite(raw.elevationY) ? raw.elevationY : 0) * METERS_TO_FEET).toFixed(1),
+        )
 
         return (
           <>

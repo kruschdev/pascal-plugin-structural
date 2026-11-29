@@ -24,6 +24,7 @@ import {
   belongsToLevel,
   getRequiredBracedWallPercent,
   isHoldDownConnector,
+  levelSortOrder,
   resolveHoldDownUpliftLbs,
   resolveNodeLevelId,
   sameLevelOrUnscoped,
@@ -68,9 +69,66 @@ export type LoadPathAnalysisReport = {
   upliftFindings: string[]
 }
 
+function hasLegalColumnFooting(col: SceneNodeLike): boolean {
+  if (typeof col.footingWidthIn !== 'number' || !Number.isFinite(col.footingWidthIn)) return false
+  const pos = col.position ?? [0, 0, 0]
+  return evaluateIrcWindSeismicCandidate(
+    {
+      id: col.id,
+      kind: 'structural:column',
+      pos: [pos[0], pos[1], pos[2]],
+      footingWidthIn: col.footingWidthIn,
+    },
+    'audit',
+  ).legal
+}
+
+/**
+ * Verify that `col.transfersToNodeId` points to a real lower `structural:column`
+ * whose acyclic transfer chain terminates at a column with a legal spread footing (IRC R403.1).
+ * Rejects self-references, 2+ node cycles, non-column targets, and ungrounded chains.
+ */
+export function resolvesToValidLowerColumn(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  col: SceneNodeLike,
+): boolean {
+  const firstTargetId = typeof col.transfersToNodeId === 'string' ? col.transfersToNodeId : ''
+  if (
+    !firstTargetId ||
+    firstTargetId === col.id ||
+    firstTargetId.startsWith('footing_') ||
+    firstTargetId.startsWith('footing:')
+  ) {
+    return false
+  }
+  const visited = new Set<string>([col.id])
+  let prev = col
+  let cur = nodes[firstTargetId]
+  while (cur && cur.type === 'structural:column') {
+    if (visited.has(cur.id)) return false
+    const prevLvlId = resolveNodeLevelId(nodes, prev)
+    const curLvlId = resolveNodeLevelId(nodes, cur)
+    const prevLvl = prevLvlId ? nodes[prevLvlId] : undefined
+    const curLvl = curLvlId ? nodes[curLvlId] : undefined
+    if (prevLvl?.type === 'level' && curLvl?.type === 'level') {
+      if (levelSortOrder(curLvl) > levelSortOrder(prevLvl)) return false
+    }
+    visited.add(cur.id)
+    if (hasLegalColumnFooting(cur)) return true
+    const nextId = typeof cur.transfersToNodeId === 'string' ? cur.transfersToNodeId : ''
+    if (!nextId || nextId.startsWith('footing_') || nextId.startsWith('footing:')) {
+      return false
+    }
+    prev = cur
+    cur = nodes[nextId]
+  }
+  return false
+}
+
 function getWallLengthM(w: SceneNodeLike): number {
   if (!Array.isArray(w.start) || !Array.isArray(w.end)) return 0
-  return Math.hypot(w.end[0] - w.start[0], w.end[1] - w.start[1])
+  const len = Math.hypot(w.end[0] - w.start[0], w.end[1] - w.start[1])
+  return Number.isFinite(len) ? len : 0
 }
 
 /** Merge overlapping or touching 1D intervals `[a, b]` so parallel walls in the same BWL never double-count. */
@@ -109,11 +167,19 @@ export function evaluateBracedWallLines(params: {
     params.levelId ? belongsToLevel(params.nodes, n, params.levelId) : true,
   )
   const walls = all.filter((n) => n.type === 'wall' && Array.isArray(n.start) && Array.isArray(n.end))
-  const requiredPercent = getRequiredBracedWallPercent({
-    windMph: design.windMph,
-    seismicCategory: design.seismicCategory,
-    storiesAbove: design.storiesAbove,
-  })
+  const assemblies = Object.values(params.nodes).filter((n) => n.type === 'structural:assembly')
+  const explicitStoriesAbove = params.design?.storiesAbove
+  const storiesAboveForLevel = (levelKey: string): 0 | 1 | 2 => {
+    if (explicitStoriesAbove !== undefined) return explicitStoriesAbove
+    if (levelKey !== 'default') {
+      const lvlAsm = assemblies.find((a) => resolveNodeLevelId(params.nodes, a) === levelKey)
+      const asmStories = (lvlAsm?.designParams as Partial<StructuralDesignParams> | undefined)?.storiesAbove
+      if (asmStories === 0 || asmStories === 1 || asmStories === 2) return asmStories
+    }
+    const fallbackStories = (assemblies[0]?.designParams as Partial<StructuralDesignParams> | undefined)?.storiesAbove
+    if (fallbackStories === 0 || fallbackStories === 1 || fallbackStories === 2) return fallbackStories
+    return design.storiesAbove
+  }
   const requiresPlateWashers = isHighSeismicCategory(design.seismicCategory)
 
   type WallEntry = {
@@ -143,20 +209,25 @@ export function evaluateBracedWallLines(params: {
     const dx = Math.abs(end[0] - start[0])
     const dz = Math.abs(end[1] - start[1])
     const lenM = Math.hypot(dx, dz)
-    if (lenM < 0.3) continue
+    if (!Number.isFinite(lenM) || lenM < 0.3) continue
 
     const axis: 'X' | 'Z' = dx >= dz ? 'X' : 'Z'
     const offsetM = axis === 'X' ? (start[1] + end[1]) / 2 : (start[0] + end[0]) / 2
     const projMinM = axis === 'X' ? Math.min(start[0], end[0]) : Math.min(start[1], end[1])
     const projMaxM = axis === 'X' ? Math.max(start[0], end[0]) : Math.max(start[1], end[1])
+    if (!Number.isFinite(offsetM) || !Number.isFinite(projMinM) || !Number.isFinite(projMaxM)) continue
     const ux = (end[0] - start[0]) / lenM
     const uz = (end[1] - start[1]) / lenM
     const projAt = (u: number): number => (axis === 'X' ? start[0] + ux * u : start[1] + uz * u)
 
+    const wallLevelKey = resolveNodeLevelId(params.nodes, w) ?? 'default'
+    const wallStoriesAbove = storiesAboveForLevel(wallLevelKey)
+    const wallHeightM = resolveWallHeightM(params.nodes, w, 2.7432)
+
     // Split wall into real continuous solid pier intervals around child doors/windows (both native & Pascal `item` openings)
     const canonicalWall = canonicalWallsById.get(w.id)
     const childOpenings = canonicalWall
-      ? normalizeCanonicalWallOpenings(canonicalWall.openings, lenM, resolveWallHeightM(params.nodes, w, 2.55))
+      ? normalizeCanonicalWallOpenings(canonicalWall.openings, lenM, wallHeightM)
       : w.visible === false
         ? extractWallOpenings(params.nodes, w)
         : []
@@ -173,7 +244,6 @@ export function evaluateBracedWallLines(params: {
     }
     if (cursor < lenM) solidRanges.push([cursor, lenM])
 
-    const wallHeightM = typeof w.height === 'number' && w.height > 0 ? w.height : 2.7432
     const toProjInterval = ([u0, u1]: readonly [number, number]): [number, number] => {
       const p0 = projAt(u0)
       const p1 = projAt(u1)
@@ -184,7 +254,7 @@ export function evaluateBracedWallLines(params: {
       .map(toProjInterval)
     // IRC Table R602.10.5 / R602.10.6.4: CS-PF portal frames apply only adjacent to openings on walls <= 10 ft (3.05 m)
     const portalIntervalsM: Array<[number, number]> =
-      childOpenings.length > 0 && wallHeightM <= 3.06 && design.storiesAbove <= 1
+      childOpenings.length > 0 && wallHeightM <= 3.06 && wallStoriesAbove <= 1
         ? solidRanges
             .filter(([u0, u1]) => {
               const seg = u1 - u0
@@ -195,7 +265,7 @@ export function evaluateBracedWallLines(params: {
     const maxSolidPierM = solidRanges.reduce((max, [u0, u1]) => Math.max(max, u1 - u0), 0)
     entries.push({
       wall: w,
-      levelKey: resolveNodeLevelId(params.nodes, w) ?? 'default',
+      levelKey: wallLevelKey,
       axis,
       offsetM,
       projMinM,
@@ -216,6 +286,12 @@ export function evaluateBracedWallLines(params: {
 
   for (const levelKey of levelKeys) {
     const targetLevel = levelKey === 'default' ? null : levelKey
+    const levelStoriesAbove = storiesAboveForLevel(levelKey)
+    const requiredPercent = getRequiredBracedWallPercent({
+      windMph: design.windMph,
+      seismicCategory: design.seismicCategory,
+      storiesAbove: levelStoriesAbove,
+    })
     for (const axis of ['X', 'Z'] as const) {
       const axisEntries = entries
         .filter((e) => e.levelKey === levelKey && e.axis === axis)
@@ -278,7 +354,7 @@ export function evaluateBracedWallLines(params: {
 
         const overturningUpliftLbs =
           bracingMethod === 'Engineered-Shear'
-            ? design.storiesAbove >= 1
+            ? levelStoriesAbove >= 1
               ? 7200
               : 4800
             : bracingMethod === 'CS-PF'
@@ -319,7 +395,7 @@ export function evaluateBracedWallLines(params: {
         const passes = prescriptivePasses || remediatedByHoldDown
         const edgeNailSpacingIn: 2 | 3 | 4 | 6 =
           bracingMethod === 'Engineered-Shear'
-            ? design.storiesAbove >= 1
+            ? levelStoriesAbove >= 1
               ? 2
               : 3
             : highLateral
@@ -457,8 +533,11 @@ export function traceStructuralLoadPaths(params: {
             ? 3200
             : 1800
 
-    const beamY = typeof beam.elevationY === 'number' ? beam.elevationY : 2.4
-    const beamDepthM = (typeof beam.depthIn === 'number' ? beam.depthIn : 11.875) * 0.0254
+    const beamY = typeof beam.elevationY === 'number' && Number.isFinite(beam.elevationY) ? beam.elevationY : 2.4
+    const beamDepthM =
+      (typeof beam.depthIn === 'number' && Number.isFinite(beam.depthIn) && beam.depthIn > 0
+        ? beam.depthIn
+        : 11.875) * 0.0254
     const beamBottomY = beamY - beamDepthM / 2
 
     for (const [endIdx, pt] of [start, end].entries()) {
@@ -466,10 +545,14 @@ export function traceStructuralLoadPaths(params: {
       const col = columns.find((c) => {
         if (!sameLevelOrUnscoped(beamLvl, resolveNodeLevelId(params.nodes, c))) return false
         const p = c.position ?? [0, 0, 0]
-        const colH = typeof c.heightM === 'number' ? c.heightM : 2.74
+        const colH =
+          typeof c.heightM === 'number' && Number.isFinite(c.heightM) && c.heightM > 0 ? c.heightM : 2.74
         const colTopY = p[1] + colH
         const planMatch = Math.hypot(p[0] - pt[0], p[2] - pt[1]) <= SUPPORT_TOL_M
-        const verticalMatch = p[1] <= beamBottomY - 0.25 && colTopY >= beamBottomY - 0.55
+        const verticalMatch =
+          p[1] <= beamBottomY - 0.10 &&
+          colTopY >= beamBottomY - 0.35 &&
+          colTopY <= beamY + beamDepthM / 2 + 0.35
         return planMatch && verticalMatch
       })
       if (col) {
@@ -496,7 +579,7 @@ export function traceStructuralLoadPaths(params: {
         const ws = w.start!
         const we = w.end!
         const len = Math.hypot(we[0] - ws[0], we[1] - ws[1])
-        if (len < 0.05) return false
+        if (!Number.isFinite(len) || len < 0.05) return false
         const ux = (we[0] - ws[0]) / len
         const uz = (we[1] - ws[1]) / len
         const proj = (pt[0] - ws[0]) * ux + (pt[1] - ws[1]) * uz
@@ -534,31 +617,21 @@ export function traceStructuralLoadPaths(params: {
   // 2. Check every column's load transfer down to a verified lower column or pad footing
   for (const col of columns) {
     const pos = col.position ?? [0, 0, 0]
-    const load = typeof col.axialLoadLbs === 'number' ? col.axialLoadLbs : 4500
-    const hasFooting =
-      typeof col.footingWidthIn === 'number' &&
-      Number.isFinite(col.footingWidthIn) &&
-      evaluateIrcWindSeismicCandidate(
-        {
-          id: col.id,
-          kind: 'structural:column',
-          pos: [pos[0], pos[1], pos[2]],
-          footingWidthIn: col.footingWidthIn,
-        },
-        'audit',
-      ).legal
+    const load =
+      typeof col.axialLoadLbs === 'number' && Number.isFinite(col.axialLoadLbs) && col.axialLoadLbs >= 0
+        ? col.axialLoadLbs
+        : 4500
+    const hasFooting = hasLegalColumnFooting(col)
     const targetId = typeof col.transfersToNodeId === 'string' ? col.transfersToNodeId : ''
     const isFootingTarget = targetId.startsWith('footing_') || targetId.startsWith('footing:')
-    const hasVerifiedTarget = isFootingTarget
-      ? hasFooting
-      : Boolean(targetId && params.nodes[targetId])
-    const continuous = hasFooting || hasVerifiedTarget
+    const hasVerifiedLowerCol = resolvesToValidLowerColumn(params.nodes, col)
+    const continuous = hasFooting || hasVerifiedLowerCol
     gravityLinks.push({
       fromNodeId: col.id,
       fromType: 'column',
-      toNodeId: hasVerifiedTarget ? targetId : hasFooting ? `footing_${col.id}` : null,
+      toNodeId: hasVerifiedLowerCol ? targetId : hasFooting ? `footing_${col.id}` : null,
       toType:
-        hasVerifiedTarget && !isFootingTarget
+        hasVerifiedLowerCol
           ? 'lower-column'
           : hasFooting
             ? 'pad-footing'
@@ -569,8 +642,10 @@ export function traceStructuralLoadPaths(params: {
       requiresSquashBlock: levelHasTji(col) && !col.hasSquashBlocks,
       issue: continuous
         ? undefined
-        : targetId && !isFootingTarget && !params.nodes[targetId]
-          ? `Column ${col.id} references missing target "${targetId}" with no spread footing (broken load path, IRC R403.1).`
+        : targetId && !isFootingTarget && !hasVerifiedLowerCol
+          ? !params.nodes[targetId]
+            ? `Column ${col.id} references missing target "${targetId}" with no spread footing (broken load path, IRC R403.1).`
+            : `Column ${col.id} transfer target "${targetId}" does not resolve to an acyclic lower column grounded on a footing (IRC R403.1).`
           : `Column ${col.id} (${load} lbs) lacks a foundation pad footing or stacked lower column (IRC R403.1).`,
     })
   }
@@ -640,21 +715,14 @@ export function traceStructuralLoadPaths(params: {
   for (const col of columns) {
     const colLvl = resolveNodeLevelId(params.nodes, col)
     const cPos = col.position ?? [0, 0, 0]
-    const targetId = typeof col.transfersToNodeId === 'string' ? col.transfersToNodeId : ''
-    const stacksOntoLowerCol = Boolean(
-      targetId &&
-        targetId !== col.id &&
-        !targetId.startsWith('footing_') &&
-        !targetId.startsWith('footing:') &&
-        params.nodes[targetId]?.type === 'structural:column',
-    )
+    const stacksOntoLowerCol = resolvesToValidLowerColumn(params.nodes, col)
     const lvlAsm = colLvl
       ? assemblies.find((a) => resolveNodeLevelId(params.nodes, a) === colLvl)
       : assemblies[0]
     const levelFoundationDisabled =
       lvlAsm !== undefined &&
       (lvlAsm.visibleSystems as Record<string, boolean> | undefined)?.foundation === false &&
-      (typeof col.footingWidthIn !== 'number' || col.footingWidthIn <= 0)
+      (typeof col.footingWidthIn !== 'number' || !Number.isFinite(col.footingWidthIn) || col.footingWidthIn <= 0)
     const needsFoundationBase = !stacksOntoLowerCol && !levelFoundationDisabled
 
     if (needsFoundationBase) {
@@ -687,7 +755,7 @@ export function traceStructuralLoadPaths(params: {
     upliftFindings.push(`Column(s) [${missingCaps.join(', ')}] lack post-to-beam caps (BC/LPC/CCQ) resisting uplift/lateral displacement (IRC R502.9).`)
   }
 
-  const bracedWallLines = evaluateBracedWallLines({ nodes: params.nodes, design })
+  const bracedWallLines = evaluateBracedWallLines({ nodes: params.nodes, design: params.design })
   const brokenLoadPaths = gravityLinks.filter((l) => !l.continuous || Boolean(l.issue)).length
 
   return {

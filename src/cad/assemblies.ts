@@ -352,7 +352,9 @@ export function buildColumnCad(options: ColumnCadOptions = {}): Group {
  */
 export function buildFirestopCad(options: FirestopCadOptions): Group {
   const { firestopKind } = options
-  const rule = FIRESTOP_RULES[firestopKind]
+  const rule = Object.prototype.hasOwnProperty.call(FIRESTOP_RULES, firestopKind)
+    ? FIRESTOP_RULES[firestopKind]
+    : FIRESTOP_RULES['wall-vertical-10ft']
   const matKind: FirestopMaterial = options.material ?? rule.defaultMaterial
   const pool = options.pool ?? createStructuralMaterialPool()
   const fsMat = firestopMaterialForKind(pool, matKind)

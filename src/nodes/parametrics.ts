@@ -4,7 +4,7 @@
 
 import type { ParametricDescriptor } from '@pascal-app/core'
 import { resolveBeamCatalogEntry, resolveColumnCatalogEntry } from '../irc/sizing'
-import { CONNECTOR_CATALOG, getConnectorBySku } from '../irc/tables'
+import { CONNECTOR_CATALOG, FIRESTOP_RULES, getConnectorBySku } from '../irc/tables'
 import {
   AssemblyKindEnum,
   FloorSystemEnum,
@@ -187,4 +187,18 @@ export const structuralFirestopParametrics: ParametricDescriptor<StructuralFires
       ],
     },
   ],
+  derive: (next, patch) => {
+    if (
+      patch.firestopKind !== undefined &&
+      Object.prototype.hasOwnProperty.call(FIRESTOP_RULES, patch.firestopKind)
+    ) {
+      const rule = FIRESTOP_RULES[patch.firestopKind]
+      const derived: Partial<StructuralFirestopNode> = { codeRef: rule.codeRef }
+      if (!rule.approvedMaterials.includes(next.material)) {
+        derived.material = rule.defaultMaterial
+      }
+      return derived
+    }
+    return {}
+  },
 }

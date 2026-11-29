@@ -44,6 +44,26 @@ export function computeSceneIdentityKey(nodes: Readonly<Record<string, SceneNode
   return ''
 }
 
+/**
+ * Return a shallow-cloned node record with Framing X-Ray hidden architectural nodes restored to
+ * `visible: true` so live audits and schedules never report false regressions while X-Ray is on.
+ */
+export function buildAuditRecord(
+  record: Readonly<Record<string, SceneNodeLike>>,
+  xrayHiddenIds: ReadonlyArray<string>,
+): Readonly<Record<string, SceneNodeLike>> {
+  if (xrayHiddenIds.length === 0) return record
+  let cloned: Record<string, SceneNodeLike> | null = null
+  for (const id of xrayHiddenIds) {
+    const n = record[id]
+    if (n && n.visible === false) {
+      if (!cloned) cloned = { ...record }
+      cloned[id] = { ...n, visible: true }
+    }
+  }
+  return cloned ?? record
+}
+
 export type StructuralScheduleTab =
   | 'beams'
   | 'columns'
@@ -156,10 +176,12 @@ export const useStructuralUi = create<StructuralUiState>((set) => ({
   setFloorSystem: (floorSystem) => set({ floorSystem }),
   setRoofSystem: (roofSystem) => set({ roofSystem }),
   setGroundSnowPsf: (groundSnowPsf) => {
+    if (!Number.isFinite(groundSnowPsf)) return
     const clamped = Math.max(0, Math.min(200, groundSnowPsf))
     set((s) => ({ groundSnowPsf: clamped, editedDesignParams: { ...s.editedDesignParams, groundSnowPsf: clamped } }))
   },
   setWindMph: (windMph) => {
+    if (!Number.isFinite(windMph)) return
     const clamped = Math.max(85, Math.min(200, windMph))
     set((s) => ({ windMph: clamped, editedDesignParams: { ...s.editedDesignParams, windMph: clamped } }))
   },
@@ -168,10 +190,12 @@ export const useStructuralUi = create<StructuralUiState>((set) => ({
   setSeismicCategory: (seismicCategory) =>
     set((s) => ({ seismicCategory, editedDesignParams: { ...s.editedDesignParams, seismicCategory } })),
   setFrostDepthIn: (frostDepthIn) => {
+    if (!Number.isFinite(frostDepthIn)) return
     const clamped = Math.max(0, Math.min(96, frostDepthIn))
     set((s) => ({ frostDepthIn: clamped, editedDesignParams: { ...s.editedDesignParams, frostDepthIn: clamped } }))
   },
   setSoilBearingPsf: (soilBearingPsf) => {
+    if (!Number.isFinite(soilBearingPsf)) return
     const clamped = Math.max(1000, Math.min(6000, soilBearingPsf))
     set((s) => ({ soilBearingPsf: clamped, editedDesignParams: { ...s.editedDesignParams, soilBearingPsf: clamped } }))
   },

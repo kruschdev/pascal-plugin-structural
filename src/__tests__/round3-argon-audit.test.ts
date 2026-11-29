@@ -413,7 +413,7 @@ describe('Round 3 Gemini 4 Argon Audit Regression Suite (R3-BUG-01..06, R3-OPT-0
     expect(panelSrc).toContain('n.visible !== false')
 
     const inspSrc = fs.readFileSync(path.join(root, 'src/ui/inspector-card.tsx'), 'utf8')
-    expect(inspSrc).toContain('isStructuralNode ? auditStructuralScene(nodes, designOverride) : null')
+    expect(inspSrc).toContain('isStructuralNode ? auditStructuralScene(auditRecord, designOverride) : null')
 
     const voiceSrc = fs.readFileSync(path.join(root, 'scripts/add-voiceover.sh'), 'utf8')
     expect(voiceSrc).toContain('sys.argv[1]')

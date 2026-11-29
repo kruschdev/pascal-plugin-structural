@@ -19,6 +19,7 @@ import { generateStructuralSchedulePack } from '../irc/schedule'
 import type { SceneNodeLike } from '../irc/tables'
 import {
   type StructuralScheduleTab,
+  buildAuditRecord,
   computeSceneIdentityKey,
   useStructuralUi,
 } from './store'
@@ -56,18 +57,10 @@ export default function StructuralScheduleView() {
     () => (isSameScene ? xrayHiddenNodeIds : []),
     [isSameScene, xrayHiddenNodeIds],
   )
-  const auditRecord = useMemo(() => {
-    if (effectiveXrayHiddenIds.length === 0) return record
-    let cloned: Record<string, SceneNodeLike> | null = null
-    for (const id of effectiveXrayHiddenIds) {
-      const n = record[id]
-      if (n && n.visible === false) {
-        if (!cloned) cloned = { ...record }
-        cloned[id] = { ...n, visible: true }
-      }
-    }
-    return cloned ?? record
-  }, [record, effectiveXrayHiddenIds])
+  const auditRecord = useMemo(
+    () => buildAuditRecord(record, effectiveXrayHiddenIds),
+    [record, effectiveXrayHiddenIds],
+  )
   const designOverride = useMemo(
     () => (Object.keys(effectiveEditedDesignParams).length > 0 ? effectiveEditedDesignParams : undefined),
     [effectiveEditedDesignParams],

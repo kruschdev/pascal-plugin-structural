@@ -30,6 +30,7 @@ import {
   type StructuralLayerKey,
   type StructuralScheduleTab,
   type UiStudSize,
+  buildAuditRecord,
   computeSceneIdentityKey,
   useStructuralUi,
 } from './store'
@@ -306,18 +307,10 @@ export default function StructuralHostPanel() {
     () => (Object.keys(effectiveEditedDesignParams).length > 0 ? effectiveEditedDesignParams : undefined),
     [effectiveEditedDesignParams],
   )
-  const auditRecord = useMemo(() => {
-    if (effectiveXrayHiddenIds.length === 0) return record
-    let cloned: Record<string, SceneNodeLike> | null = null
-    for (const id of effectiveXrayHiddenIds) {
-      const n = record[id]
-      if (n && n.visible === false) {
-        if (!cloned) cloned = { ...record }
-        cloned[id] = { ...n, visible: true }
-      }
-    }
-    return cloned ?? record
-  }, [record, effectiveXrayHiddenIds])
+  const auditRecord = useMemo(
+    () => buildAuditRecord(record, effectiveXrayHiddenIds),
+    [record, effectiveXrayHiddenIds],
+  )
   const autoFrameDesign = useMemo(() => {
     const firstAssembly = Object.values(record).find((n) => n.type === 'structural:assembly')
     const persisted = (firstAssembly?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
@@ -462,8 +455,8 @@ export default function StructuralHostPanel() {
       elevationY: Number(Math.max(2.1, b.avgWallHeightM - 0.18).toFixed(2)),
       role: 'floor-girder',
       preferredFamily: family,
-      species,
-      snowLoadPsf: groundSnowPsf,
+      species: autoFrameDesign.species,
+      snowLoadPsf: autoFrameDesign.groundSnowPsf,
       autoPlaceHangers: true,
     })
     commitCreatedNodes(outcome.createdNodes ?? [], false)
@@ -487,8 +480,8 @@ export default function StructuralHostPanel() {
       heightM: Number(b.avgWallHeightM.toFixed(3)),
       axialLoadLbs: columnType === 'steel-hss' ? 24000 : columnType === 'psl' ? 16000 : 10000,
       preferredType: columnType,
-      soilBearingPsf,
-      frostDepthIn,
+      soilBearingPsf: autoFrameDesign.soilBearingPsf,
+      frostDepthIn: autoFrameDesign.frostDepthIn,
       hasSquashBlocks: floorSystem === 'tji-ijoist',
       autoPlaceBaseAndCap: true,
     })

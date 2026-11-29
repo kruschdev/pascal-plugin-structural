@@ -5,7 +5,7 @@
  */
 
 import type { ChatToolCardProps } from '@pascal-app/editor'
-import { STRUCTURAL_SCHEDULE_VIEW_ID } from './structural-panel'
+import { STRUCTURAL_SCHEDULE_VIEW_ID } from '../render'
 
 type AuditFindingLike = {
   id: string

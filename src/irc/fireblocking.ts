@@ -208,6 +208,18 @@ export function deriveRequiredFirestops(params: {
     }
   }
 
+  // Derive level base elevation and top-plate plane from actual wall elevations & heights on this level
+  const wallBases = walls.map((w) => (typeof w.elevation === 'number' && Number.isFinite(w.elevation) ? w.elevation : 0))
+  const levelBaseY = wallBases.length > 0 ? Math.min(...wallBases) : 0
+  const maxWallTopY = walls.reduce((maxTop, w) => {
+    const base = typeof w.elevation === 'number' && Number.isFinite(w.elevation) ? w.elevation : 0
+    const h = resolveWallHeightM(nodes, w, 2.7432)
+    return Math.max(maxTop, base + h)
+  }, 0)
+  const levelCeilingY = maxWallTopY > levelBaseY ? maxWallTopY : levelBaseY + 2.7432
+  const bottomPlateY = Number((levelBaseY + 0.04).toFixed(3))
+  const topPlateY = maxWallTopY > levelBaseY ? Number((maxWallTopY - 0.04).toFixed(3)) : Number((levelBaseY + 2.7).toFixed(3))
+
   // 2. IRC R302.11(1): Soffits / Drop ceilings / Kitchen cabinet bulkheads / Knee walls
   for (const zone of zones) {
     const name = typeof zone.name === 'string' ? zone.name : ''
@@ -215,8 +227,10 @@ export function deriveRequiredFirestops(params: {
     const isSoffitZone = isKnee || /kitchen|bath|soffit|drop|bulkhead|closet/i.test(name)
     if (!isSoffitZone || !Array.isArray(zone.polygon) || zone.polygon.length < 3) continue
     const b = polygonBounds(zone.polygon)
-    const ceilingY = typeof zone.ceilingHeight === 'number' ? zone.ceilingHeight : isKnee ? 1.35 : 2.44
-    const elevY = isKnee ? Math.max(0.6, ceilingY - 0.15) : Math.max(1.8, ceilingY - 0.3)
+    const ceilingY = typeof zone.ceilingHeight === 'number' && Number.isFinite(zone.ceilingHeight)
+      ? zone.ceilingHeight
+      : isKnee ? 1.35 : 2.44
+    const elevY = levelBaseY + (isKnee ? Math.max(0.6, ceilingY - 0.15) : Math.max(1.8, ceilingY - 0.3))
     // Emit along both exposed vertical-to-horizontal perimeter edges of the soffit/knee zone
     const edges: Array<{ labelSuffix: string; start: Vec2; end: Vec2 }> = [
       { labelSuffix: 'North/South edge', start: [b.minX, b.minZ], end: [b.maxX, b.minZ] },
@@ -310,18 +324,6 @@ export function deriveRequiredFirestops(params: {
       }
     }
   }
-
-  // Derive level base elevation and top-plate plane from actual wall elevations & heights on this level
-  const wallBases = walls.map((w) => (typeof w.elevation === 'number' && Number.isFinite(w.elevation) ? w.elevation : 0))
-  const levelBaseY = wallBases.length > 0 ? Math.min(...wallBases) : 0
-  const maxWallTopY = walls.reduce((maxTop, w) => {
-    const base = typeof w.elevation === 'number' && Number.isFinite(w.elevation) ? w.elevation : 0
-    const h = resolveWallHeightM(nodes, w, 2.7432)
-    return Math.max(maxTop, base + h)
-  }, 0)
-  const levelCeilingY = maxWallTopY > levelBaseY ? maxWallTopY : levelBaseY + 2.7432
-  const bottomPlateY = Number((levelBaseY + 0.04).toFixed(3))
-  const topPlateY = maxWallTopY > levelBaseY ? Number((maxWallTopY - 0.04).toFixed(3)) : Number((levelBaseY + 2.7).toFixed(3))
 
   // 4. IRC R302.11(4): Vertical chases / chimneys / plumbing wet shafts (axis-aligned at actual level ceiling plane)
   for (const zone of zones) {
@@ -470,5 +472,6 @@ export function isApprovedFirestopMaterial(
   kind: FirestopKind,
   material: FirestopMaterial,
 ): boolean {
+  if (!Object.prototype.hasOwnProperty.call(FIRESTOP_RULES, kind)) return false
   return FIRESTOP_RULES[kind].approvedMaterials.includes(material)
 }

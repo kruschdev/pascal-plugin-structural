@@ -943,6 +943,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
     canonicalWallsById.set(cw.id, cw)
   }
   const fdnTopOffset = showFloor ? jDepthM + 0.02 : 0.02
+  const emitFoundation = showFoundation && isLowestWalledLevelInBuilding(nodes, levelId)
   for (const wall of walls) {
     const rawOv = wallOverrides[wall.id]
     const ov = typeof rawOv === 'string' ? { construction: rawOv } : rawOv
@@ -980,7 +981,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
 
     // Foundation stem wall + continuous strip footing seated cleanly BELOW floor framing
     // (only beneath the lowest walled story so upper floors never emit mid-air concrete footings)
-    if (showFoundation && isLowestWalledLevelInBuilding(nodes, levelId)) {
+    if (emitFoundation) {
       const stemTopY = baseY - fdnTopOffset
       const stemH = 0.28
       const ftgH = 0.20
@@ -997,7 +998,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
 
     const canonicalWall = canonicalWallsById.get(wall.id)
     const openings = canonicalWall
-      ? normalizeCanonicalWallOpenings(canonicalWall.openings, wallLenM, resolveWallHeightM(nodes, wall, 2.55))
+      ? normalizeCanonicalWallOpenings(canonicalWall.openings, wallLenM, wallH)
       : wall.visible === false
         ? extractWallOpenings(nodes, wall)
         : []

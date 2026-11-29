@@ -50,6 +50,7 @@ import {
   getConnectorBySku,
   isHighestWalledLevelInBuilding,
   isHoldDownConnector,
+  isLowestWalledLevelInBuilding,
   levelSortOrder,
   resolveHoldDownUpliftLbs,
   resolveNodeLevelId,
@@ -127,7 +128,7 @@ export function autopopulateStructuralScene(
   const zones = levelNodes.filter((n) => n.type === 'zone' || n.type === 'room')
   const plumbingFixtures = levelNodes.filter((n) => n.type === 'plumbing:fixture')
   const includeRoof = options.includeRoof ?? (roofs.length > 0 || isHighestWalledLevelInBuilding(nodes, levelId))
-  const includeFoundation = options.includeFoundation ?? true
+  const includeFoundation = options.includeFoundation ?? isLowestWalledLevelInBuilding(nodes, levelId)
   const includeFireblocking = options.includeFireblocking ?? true
   const levelCommercialRtus = findLevelCommercialRtus(nodes, levelId)
 
@@ -399,7 +400,7 @@ export function autopopulateStructuralScene(
     const ws = hostWall.start!
     const we = hostWall.end!
     const lenM = Math.hypot(we[0] - ws[0], we[1] - ws[1])
-    if (lenM < 0.2) continue
+    if (!Number.isFinite(lenM) || lenM < 0.2) continue
     const ux = (we[0] - ws[0]) / lenM
     const uz = (we[1] - ws[1]) / lenM
     const yaw = Math.atan2(-(we[1] - ws[1]), we[0] - ws[0])
@@ -667,7 +668,7 @@ export function autopopulateStructuralScene(
           const ws = w.start!
           const we = w.end!
           const len = Math.hypot(we[0] - ws[0], we[1] - ws[1])
-          if (len < 0.05) return false
+          if (!Number.isFinite(len) || len < 0.05) return false
           const ux = (we[0] - ws[0]) / len
           const uz = (we[1] - ws[1]) / len
           const proj = (pt[0] - ws[0]) * ux + (pt[1] - ws[1]) * uz
@@ -996,8 +997,26 @@ export function autopopulateStructuralScene(
       }, 0)
     const alreadyHasHoldDown = existingQualifyingQty >= 2
     if (hdSku && !alreadyHasHoldDown) {
+      const bwlWalls = walls.filter((w) => bwlWallSet.has(w.id))
+      let bwlMinX = Number.POSITIVE_INFINITY
+      let bwlMinZ = Number.POSITIVE_INFINITY
+      let bwlBaseY = levelBaseY
+      if (bwlWalls.length > 0) {
+        let minElev = Number.POSITIVE_INFINITY
+        for (const w of bwlWalls) {
+          const ws = w.start!
+          const we = w.end!
+          bwlMinX = Math.min(bwlMinX, ws[0], we[0])
+          bwlMinZ = Math.min(bwlMinZ, ws[1], we[1])
+          const elev = typeof w.elevation === 'number' && Number.isFinite(w.elevation) ? w.elevation : 0
+          if (elev < minElev) minElev = elev
+        }
+        if (Number.isFinite(minElev)) bwlBaseY = minElev
+      }
+      const anchorX = Number.isFinite(bwlMinX) ? bwlMinX : minX
+      const anchorZ = Number.isFinite(bwlMinZ) ? bwlMinZ : minZ
       const hdPos: Vec3 =
-        bwl.axis === 'X' ? [minX + 0.15, levelBaseY, bwl.offsetM] : [bwl.offsetM, levelBaseY, minZ + 0.15]
+        bwl.axis === 'X' ? [anchorX + 0.15, bwlBaseY, bwl.offsetM] : [bwl.offsetM, bwlBaseY, anchorZ + 0.15]
       emitConnector({
         sku: hdSku,
         position: hdPos,

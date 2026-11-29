@@ -130,14 +130,27 @@ export const structuralAgentOperations = {
       Math.hypot(args.end[0] - args.start[0], args.end[1] - args.start[1]) * METERS_TO_FEET,
     )
     const role = args.role ?? 'floor-girder'
+    const isRoofRole =
+      role === 'ridge-beam' ||
+      role === 'hip-beam' ||
+      role === 'valley-beam' ||
+      role === 'porch-beam'
+    const effectiveLivePsf =
+      args.liveLoadPsf ??
+      (isRoofRole ? DEFAULT_DESIGN_PARAMS.roofLiveLoadPsf : DEFAULT_DESIGN_PARAMS.floorLiveLoadPsf)
+    const effectiveDeadPsf =
+      args.deadLoadPsf ??
+      (isRoofRole ? DEFAULT_DESIGN_PARAMS.roofDeadLoadPsf : DEFAULT_DESIGN_PARAMS.floorDeadLoadPsf)
+    const effectiveSnowPsf =
+      args.snowLoadPsf ?? (isRoofRole || role === 'header' ? DEFAULT_DESIGN_PARAMS.groundSnowPsf : 0)
     const check = sizeBeamOrHeader({
       spanFt,
       tributaryWidthFt: args.tributaryWidthFt ?? 12,
       role,
       preferredFamily: args.preferredFamily,
-      liveLoadPsf: args.liveLoadPsf,
-      deadLoadPsf: args.deadLoadPsf,
-      snowLoadPsf: args.snowLoadPsf,
+      liveLoadPsf: effectiveLivePsf,
+      deadLoadPsf: effectiveDeadPsf,
+      snowLoadPsf: effectiveSnowPsf,
       pointLoadLbs: args.pointLoadLbs,
       species: args.species,
       storiesSupported: args.storiesSupported,
@@ -163,9 +176,9 @@ export const structuralAgentOperations = {
         species: args.species ?? DEFAULT_DESIGN_PARAMS.species,
         mountStyle: args.mountStyle ?? 'flush',
         tributaryWidthFt: args.tributaryWidthFt ?? 12,
-        liveLoadPsf: args.liveLoadPsf ?? 40,
-        deadLoadPsf: args.deadLoadPsf ?? 10,
-        snowLoadPsf: args.snowLoadPsf ?? 30,
+        liveLoadPsf: effectiveLivePsf,
+        deadLoadPsf: effectiveDeadPsf,
+        snowLoadPsf: effectiveSnowPsf,
         bearingLengthIn: check.requiredBearingIn,
         jackStudsEachEnd: check.jackStudsEachEnd,
         endReactionLbs: check.shearLbs,
@@ -371,6 +384,14 @@ export const structuralAgentOperations = {
       compartmentAreaSqFt?: number
     },
   ): AgentOperationResult {
+    if (!Object.prototype.hasOwnProperty.call(FIRESTOP_RULES, args.firestopKind)) {
+      return {
+        ok: false,
+        tool: 'structural_place_firestop',
+        text: `Unknown firestopKind "${String(args.firestopKind)}". Valid kinds: ${Object.keys(FIRESTOP_RULES).join(', ')}.`,
+        data: { firestopKind: args.firestopKind },
+      }
+    }
     const rule = FIRESTOP_RULES[args.firestopKind]
     const material = args.material ?? rule.defaultMaterial
     if (!isApprovedFirestopMaterial(args.firestopKind, material)) {
@@ -422,6 +443,7 @@ export const structuralAgentOperations = {
       tributaryWidthFt?: number
       role?: BeamRole
       preferredBeamFamily?: BeamMaterialFamily
+      preferredColumnType?: ColumnType
       floorSystem?: FloorSystemKind
       roofSystem?: RoofSystemKind
       pitchRiseOver12?: number
@@ -496,6 +518,7 @@ export const structuralAgentOperations = {
       const res = sizeColumnAndFooting({
         axialLoadLbs: args.axialLoadLbs ?? 8000,
         unbracedHeightFt: args.unbracedHeightFt ?? 9,
+        preferredType: args.preferredColumnType,
         soilBearingPsf: design.soilBearingPsf,
         frostDepthIn: design.frostDepthIn,
       })

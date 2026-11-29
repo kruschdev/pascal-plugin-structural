@@ -78,6 +78,8 @@ export function lumberMaterialForSpecies(
     case 'spf-2':
     case 'hem-fir-2':
       return pool.lumberSpf
+    default:
+      return pool.lumberDfl
   }
 }
 
@@ -100,6 +102,8 @@ export function beamMaterialForFamily(
       return pool.steelRedOxide
     case 'flitch':
       return pool.lumberDfl
+    default:
+      return pool.lvlVeneer
   }
 }
 
@@ -119,5 +123,7 @@ export function firestopMaterialForKind(
       return pool.firestopMineralWool
     case 'intumescent-collar':
       return pool.firestopIntumescentRed
+    default:
+      return pool.lumberSpf
   }
 }

@@ -89,7 +89,7 @@ const DesignParamsSchema = z
 export const structuralAgentTools: PluginAgentTools = {
   pluginId: 'krusch:structural',
   apiVersion: 1,
-  version: '0.2.0',
+  version: '0.2.1',
   instructions:
     'Structural (`krusch:structural`) holds Priority #1 right-of-way (1. Structural -> 2. Plumbing -> 3. HVAC -> 4. Electrical). Always establish `structural:assembly`, `structural:beam`, `structural:column`, `structural:connector`, and `structural:firestop` nodes before routing MEP runs. Engineered beams (LVL/Glulam/PSL/Flitch/Steel) and columns are strict no-bore keep-out zones for Plumbing and Electrical.',
   skills: [
@@ -227,6 +227,7 @@ export const structuralAgentTools: PluginAgentTools = {
         tributaryWidthFt: z.number().min(1).max(60).optional(),
         role: BeamRoleEnum.optional(),
         preferredBeamFamily: BeamFamilyEnum.optional(),
+        preferredColumnType: ColumnTypeEnum.optional(),
         floorSystem: FloorSystemEnum.optional(),
         roofSystem: RoofSystemEnum.optional(),
         pitchRiseOver12: z.number().min(0).max(24).optional(),

@@ -4,6 +4,7 @@
  * Framework-free: zero React, Three.js, or `@pascal-app/*` imports.
  */
 
+import { resolveWallHeightM } from './openings'
 import { resolveBeamCatalogEntry, resolveColumnCatalogEntry } from './sizing'
 import {
   type BeamMaterialFamily,
@@ -17,6 +18,7 @@ import {
   type SceneNodeLike,
   type Vec2,
   getConnectorBySku,
+  resolveNodeLevelId,
 } from './tables'
 
 export type StructuralBomCategory =
@@ -107,16 +109,22 @@ export function generateStructuralBom(
   const connectors = all.filter((n) => n.type === 'structural:connector')
   const firestops = all.filter((n) => n.type === 'structural:firestop')
 
-  // Index assemblies by parent level so multi-storey projects use each level's own species & wallOverrides
-  const assemblyForLevel = (parentId?: string | null): SceneNodeLike | undefined =>
-    assemblies.find((a) => a.parentId && parentId && a.parentId === parentId) ?? assemblies[0]
+  // Index assemblies by resolved level so multi-storey / nested-room walls use each level's own species & wallOverrides
+  const assemblyForNode = (node: SceneNodeLike): SceneNodeLike | undefined => {
+    const lvl = resolveNodeLevelId(nodes, node)
+    if (lvl) {
+      const matched = assemblies.find((a) => resolveNodeLevelId(nodes, a) === lvl)
+      if (matched) return matched
+    }
+    return assemblies.find((a) => a.parentId && node.parentId && a.parentId === node.parentId) ?? assemblies[0]
+  }
 
   // 1. Wall Framing Lumber (Studs grouped by size + stock length + species; 2x4 vs 2x6 plates separated)
   const studBuckets = new Map<string, { size: '2x4' | '2x6'; stockFt: 8 | 9 | 10 | 12 | 14 | 16; species: LumberSpecies; spacingIn: number; qty: number }>()
   const plateBuckets = new Map<string, { size: '2x4' | '2x6'; species: LumberSpecies; lf: number }>()
 
   for (const w of walls) {
-    const asm = assemblyForLevel(w.parentId)
+    const asm = assemblyForNode(w)
     const species = resolveSpecies(asm?.species)
     const overrides = (asm?.wallOverrides as Record<string, { studSize?: string; studSpacingIn?: number; construction?: string }> | undefined) ?? {}
     const rule = hasOwn(overrides, w.id) ? overrides[w.id] : undefined
@@ -133,7 +141,7 @@ export function generateStructuralBom(
         : safePosNum(w.thickness, 0.14) >= 0.13
           ? '2x6'
           : '2x4'
-    const stockFt = stockStudLengthFt(safePosNum(w.height, 2.7432))
+    const stockFt = stockStudLengthFt(resolveWallHeightM(nodes, w, 2.7432))
 
     const sKey = `${sz}|${stockFt}|${species}|${spacingIn}`
     const prevS = studBuckets.get(sKey)
