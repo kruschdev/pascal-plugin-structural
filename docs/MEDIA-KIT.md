@@ -103,7 +103,7 @@ One click auto-frames an entire Pascal floorplan into a batched 3D Framing X-Ray
 
 GitHub (MIT): https://github.com/kruschdev/pascal-plugin-structural
 npm: https://www.npmjs.com/package/@kruschdev/pascal-plugin-structural
-Discussion thread: <paste pascalorg/editor Show and tell URL once posted>
+Discussion thread: https://github.com/pascalorg/editor/discussions/1330
 
 Would love feedback from anyone trying it on real house plans!
 
