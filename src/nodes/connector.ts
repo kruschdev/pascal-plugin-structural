@@ -17,7 +17,7 @@ import {
 } from '@pascal-app/core'
 import { Group } from 'three'
 import { z } from 'zod'
-import { buildConnectorCad, getPostCapSeatOffsetM } from '../cad/connectors'
+import { buildConnectorCad, getPostBaseEmbedOffsetM, getPostCapSeatOffsetM } from '../cad/connectors'
 import type { ConnectorCategory } from '../irc/tables'
 
 export const ConnectorCategoryEnum = z.enum([
@@ -66,9 +66,12 @@ export function buildStructuralConnectorGeometry(
     sku: node.sku,
     category: node.category as ConnectorCategory,
   })
-  // Seat live post-cap connectors so the bearing plate underside rests flush on top of the column shaft (y = 0)
+  // Seat live post-cap connectors flush on top of the column shaft and embed CB* post-base anchor legs below grade (y = 0)
   if (node.category === 'post-cap') {
     mesh.position.y = -getPostCapSeatOffsetM(node.sku)
+  } else if (node.category === 'post-base') {
+    const embedOffset = getPostBaseEmbedOffsetM(node.sku)
+    if (embedOffset > 0) mesh.position.y = -embedOffset
   }
   group.add(mesh)
   return group

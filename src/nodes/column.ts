@@ -70,7 +70,11 @@ export function buildStructuralColumnGeometry(
       widthIn: node.widthIn,
       depthIn: node.depthIn,
       heightM: node.heightM,
-      includeFooting: node.footingWidthIn >= 18,
+      includeFooting:
+        Number.isFinite(node.footingWidthIn) &&
+        Number.isFinite(node.footingDepthIn) &&
+        node.footingWidthIn > 0 &&
+        node.footingDepthIn > 0,
       footingBelowGrade: true,
       footingWidthM: node.footingWidthIn * INCHES_TO_METERS,
       footingThicknessM: Math.max(0.2, node.footingDepthIn * INCHES_TO_METERS),

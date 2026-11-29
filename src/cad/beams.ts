@@ -103,6 +103,8 @@ function addMesh(
   return mesh
 }
 
+const UNIT_X = new Vector3(1, 0, 0)
+
 function addMemberBetween(
   parent: Group,
   a: Vector3,
@@ -114,12 +116,15 @@ function addMemberBetween(
 ): Mesh | null {
   const dir = new Vector3().subVectors(b, a)
   const len = dir.length()
-  if (len < 0.005) return null
+  if (!Number.isFinite(len) || len < 0.005) return null
 
   const mid = new Vector3().addVectors(a, b).multiplyScalar(0.5)
-  const mesh = new Mesh(new BoxGeometry(len, memberHeight, memberThickness), material)
+  const mesh = new Mesh(
+    new BoxGeometry(len, Math.max(0.002, memberHeight), Math.max(0.002, memberThickness)),
+    material,
+  )
   mesh.position.set(mid.x, mid.y, zOffset)
-  const quat = new Quaternion().setFromUnitVectors(new Vector3(1, 0, 0), dir.normalize())
+  const quat = new Quaternion().setFromUnitVectors(UNIT_X, dir.normalize())
   mesh.quaternion.copy(quat)
   mesh.castShadow = true
   mesh.receiveShadow = true
@@ -176,10 +181,14 @@ export function buildBeamCad(options: BeamCadOptions = {}): Group {
     : undefined
 
   const family: BeamMaterialFamily = options.family ?? catalogEntry?.family ?? 'lvl'
-  const lengthM = options.lengthM ?? 8 * FEET_TO_METERS
-  const depthIn = options.depthIn ?? catalogEntry?.depthIn ?? 11.875
-  const plyCount = Math.max(1, options.plyCount ?? catalogEntry?.plyCount ?? (family === 'lvl' ? 2 : 1))
-  const widthIn = options.widthIn ?? catalogEntry?.widthIn ?? (family === 'lvl' ? 1.75 * plyCount : 3.5)
+  const rawLenM = options.lengthM ?? 8 * FEET_TO_METERS
+  const lengthM = Number.isFinite(rawLenM) && rawLenM > 0.05 ? rawLenM : 8 * FEET_TO_METERS
+  const rawDepthIn = options.depthIn ?? catalogEntry?.depthIn ?? 11.875
+  const depthIn = Number.isFinite(rawDepthIn) && rawDepthIn > 1 ? rawDepthIn : 11.875
+  const rawPlies = options.plyCount ?? catalogEntry?.plyCount ?? (family === 'lvl' ? 2 : 1)
+  const plyCount = Math.max(1, Math.round(Number.isFinite(rawPlies) ? rawPlies : 1))
+  const rawWidthIn = options.widthIn ?? catalogEntry?.widthIn ?? (family === 'lvl' ? 1.75 * plyCount : 3.5)
+  const widthIn = Number.isFinite(rawWidthIn) && rawWidthIn > 0.5 ? rawWidthIn : 3.5
   const species: LumberSpecies = options.species ?? 'df-l-2'
   const pool = options.pool ?? createStructuralMaterialPool()
 
@@ -214,7 +223,14 @@ export function buildBeamCad(options: BeamCadOptions = {}): Group {
         if (useSpacer && i === 0) {
           addMesh(
             g,
-            new Mesh(new BoxGeometry(lengthM - 0.004, depthM - 0.004, spacerThick - 0.001), pool.osbWeb),
+            new Mesh(
+              new BoxGeometry(
+                Math.max(0.002, lengthM - 0.004),
+                Math.max(0.002, depthM - 0.004),
+                Math.max(0.002, spacerThick - 0.001),
+              ),
+              pool.osbWeb,
+            ),
             0,
             depthM / 2,
             zCursor + spacerThick / 2,
@@ -238,9 +254,11 @@ export function buildBeamCad(options: BeamCadOptions = {}): Group {
       const nailPitch = 16 * INCHES_TO_METERS
       const nailGeo = new CylinderGeometry(0.0042, 0.0042, 0.0022, 8)
       nailGeo.rotateX(Math.PI / 2)
-      const count = Math.max(2, Math.floor((lengthM - 0.16) / nailPitch) + 1)
+      const nailMargin = Math.min(0.08, lengthM * 0.2)
+      const usableNailSpan = Math.max(0, lengthM - nailMargin * 2)
+      const count = usableNailSpan > 0.02 ? Math.max(2, Math.floor(usableNailSpan / nailPitch) + 1) : 1
       for (let n = 0; n < count; n++) {
-        const x = -lengthM / 2 + 0.08 + (count > 1 ? (n / (count - 1)) * (lengthM - 0.16) : 0)
+        const x = count > 1 ? -lengthM / 2 + nailMargin + (n / (count - 1)) * usableNailSpan : 0
         for (const yFrac of [0.22, 0.5, 0.78]) {
           for (const side of [-1, 1] as const) {
             addMesh(
@@ -258,14 +276,14 @@ export function buildBeamCad(options: BeamCadOptions = {}): Group {
 
     case 'lvl': {
       const seamGap = 0.0016
-      const plyThick = (widthM - seamGap * Math.max(0, plyCount - 1)) / plyCount
+      const plyThick = Math.max(0.004, (widthM - seamGap * Math.max(0, plyCount - 1)) / plyCount)
       let zCursor = -widthM / 2
 
       for (let i = 0; i < plyCount; i++) {
         const zCenter = zCursor + plyThick / 2
         addMesh(
           g,
-          new Mesh(new BoxGeometry(lengthM, depthM, plyThick - 0.0006), pool.lvlVeneer),
+          new Mesh(new BoxGeometry(lengthM, depthM, Math.max(0.002, plyThick - 0.0006)), pool.lvlVeneer),
           0,
           depthM / 2,
           zCenter,
@@ -347,7 +365,7 @@ export function buildBeamCad(options: BeamCadOptions = {}): Group {
         const lamMat = l % 2 === 0 ? pool.glulamTimber : pool.lvlVeneer
         addMesh(
           g,
-          new Mesh(new BoxGeometry(lengthM, lamHeight - glueLineH, widthM), lamMat),
+          new Mesh(new BoxGeometry(lengthM, Math.max(0.002, lamHeight - glueLineH), widthM), lamMat),
           0,
           yBottom + (lamHeight - glueLineH) / 2,
           0,
@@ -442,7 +460,9 @@ export function buildBeamCad(options: BeamCadOptions = {}): Group {
 
       // Staggered 1/2" through-bolts with round washers + hex heads/nuts at 12" OC
       const boltSpacing = 12 * INCHES_TO_METERS
-      const boltCount = Math.max(3, Math.floor((lengthM - 0.2) / boltSpacing) + 1)
+      const boltMargin = Math.min(0.1, lengthM * 0.2)
+      const usableBoltSpan = Math.max(0, lengthM - boltMargin * 2)
+      const boltCount = usableBoltSpan > 0.04 ? Math.max(3, Math.floor(usableBoltSpan / boltSpacing) + 1) : 1
       const washerGeo = new CylinderGeometry(0.017, 0.017, 0.003, 14)
       washerGeo.rotateX(Math.PI / 2)
       const hexGeo = new CylinderGeometry(0.011, 0.011, 0.011, 6)
@@ -451,7 +471,7 @@ export function buildBeamCad(options: BeamCadOptions = {}): Group {
       studGeo.rotateX(Math.PI / 2)
 
       for (let i = 0; i < boltCount; i++) {
-        const x = -lengthM / 2 + 0.1 + (boltCount > 1 ? (i / (boltCount - 1)) * (lengthM - 0.2) : 0)
+        const x = boltCount > 1 ? -lengthM / 2 + boltMargin + (i / (boltCount - 1)) * usableBoltSpan : 0
         // Double end bolts at first and last stations, staggered top/bottom along span
         const yFractions = i === 0 || i === boltCount - 1 ? [0.26, 0.74] : [i % 2 === 0 ? 0.28 : 0.72]
         for (const yf of yFractions) {
@@ -565,20 +585,22 @@ export function buildTrussCad(options: TrussCadOptions): Group {
   g.name = `structural-truss-${trussKind}`
 
   if (trussKind === 'open-web-floor') {
-    const spanM = options.spanM ?? 14 * FEET_TO_METERS
-    const depthM = options.depthM ?? 16 * INCHES_TO_METERS
+    const rawSpanM = options.spanM ?? 14 * FEET_TO_METERS
+    const spanM = Math.max(0.4, Number.isFinite(rawSpanM) ? rawSpanM : 14 * FEET_TO_METERS)
+    const rawDepthM = options.depthM ?? 16 * INCHES_TO_METERS
+    const depthM = Math.max(0.2, Number.isFinite(rawDepthM) ? rawDepthM : 16 * INCHES_TO_METERS)
     const halfSpan = spanM / 2
-    const yBot = cw / 2
-    const yTop = depthM - cw / 2
 
-    // Flat top and bottom 2x4 chords (oriented flat on 3.5" face or edge; visually crisp parallel chords)
+    // Flat top and bottom 2x4 chords aligned with `chordH` & `chordZ`
     const chordH = 2.0 * INCHES_TO_METERS
-    const chordZ = 3.5 * INCHES_TO_METERS
-    addMesh(g, new Mesh(new BoxGeometry(spanM, chordH, chordZ), woodMat), 0, chordH / 2, 0)
-    addMesh(g, new Mesh(new BoxGeometry(spanM, chordH, chordZ), woodMat), 0, depthM - chordH / 2, 0)
+    const chordZ = Math.max(0.038, cw)
+    const yBot = chordH / 2
+    const yTop = depthM - chordH / 2
+    addMesh(g, new Mesh(new BoxGeometry(spanM, chordH, chordZ), woodMat), 0, yBot, 0)
+    addMesh(g, new Mesh(new BoxGeometry(spanM, chordH, chordZ), woodMat), 0, yTop, 0)
 
     // Vertical end bearing blocks
-    const endBlockW = 0.088
+    const endBlockW = Math.min(0.088, spanM * 0.15)
     const innerH = Math.max(0.05, depthM - 2 * chordH)
     for (const sign of [-1, 1] as const) {
       addMesh(
@@ -591,8 +613,8 @@ export function buildTrussCad(options: TrussCadOptions): Group {
     }
 
     // Triangulated Warren-truss diagonal webs + galvanized gang-nail plates at every panel point
-    const panelCount = Math.max(6, Math.round(spanM / 0.48))
-    const usableSpan = spanM - endBlockW * 2
+    const usableSpan = Math.max(0.2, spanM - endBlockW * 2)
+    const panelCount = Math.max(4, Math.round(usableSpan / 0.48))
     const dx = usableSpan / panelCount
     const startX = -usableSpan / 2
     const webH = 0.045
@@ -607,13 +629,13 @@ export function buildTrussCad(options: TrussCadOptions): Group {
       addMemberBetween(g, pA, pB, webH, webZ, woodMat)
 
       // Galvanized gang-nail connector plate at each panel node
-      addGangNailPlate(g, x0, isUp ? yBot * 0.9 : yTop + 0.015, chordZ, 0.11, 0.075, pool)
+      addGangNailPlate(g, x0, isUp ? yBot + 0.015 : yTop - 0.015, chordZ, 0.11, 0.075, pool)
     }
     // Closing node plate
     addGangNailPlate(
       g,
       startX + panelCount * dx,
-      panelCount % 2 === 0 ? yBot * 0.9 : yTop + 0.015,
+      panelCount % 2 === 0 ? yBot + 0.015 : yTop - 0.015,
       chordZ,
       0.11,
       0.075,
@@ -623,18 +645,18 @@ export function buildTrussCad(options: TrussCadOptions): Group {
   }
 
   // Pitched roof trusses (Fink / Scissor / Attic)
-  const spanM = options.spanM ?? (trussKind === 'attic-truss' ? 28 : 24) * FEET_TO_METERS
+  const rawSpanM = options.spanM ?? (trussKind === 'attic-truss' ? 28 : 24) * FEET_TO_METERS
+  const spanM = Math.max(1.2, Number.isFinite(rawSpanM) ? rawSpanM : 24 * FEET_TO_METERS)
   const halfSpan = spanM / 2
-  const pitch = options.pitch ?? (trussKind === 'attic-truss' ? 9 : trussKind === 'scissor-truss' ? 7 : 6)
+  const defaultPitch = trussKind === 'attic-truss' ? 9 : trussKind === 'scissor-truss' ? 7 : 6
+  const pitch = Math.max(1, typeof options.pitch === 'number' && Number.isFinite(options.pitch) ? options.pitch : defaultPitch)
   const slope = pitch / 12
-  const overhangM = options.overhangM ?? 0.45
-  const heelH = options.heelHeightM ?? 0.18
+  const overhangM = Math.max(0, typeof options.overhangM === 'number' && Number.isFinite(options.overhangM) ? options.overhangM : 0.45)
+  const heelH = Math.max(0.05, typeof options.heelHeightM === 'number' && Number.isFinite(options.heelHeightM) ? options.heelHeightM : 0.18)
   const peakY = heelH + halfSpan * slope
 
   const leftEave = new Vector3(-halfSpan - overhangM, Math.max(0.02, heelH - overhangM * slope), 0)
   const rightEave = new Vector3(halfSpan + overhangM, Math.max(0.02, heelH - overhangM * slope), 0)
-  const leftHeel = new Vector3(-halfSpan, heelH, 0)
-  const rightHeel = new Vector3(halfSpan, heelH, 0)
   const peak = new Vector3(0, peakY, 0)
   const leftBear = new Vector3(-halfSpan, cw / 2, 0)
   const rightBear = new Vector3(halfSpan, cw / 2, 0)

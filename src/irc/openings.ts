@@ -78,16 +78,24 @@ export function normalizeCanonicalWallOpenings(
   wallLenM: number,
   wallHeightM: number,
 ): ExtractedWallOpening[] {
-  if (!Number.isFinite(wallLenM) || wallLenM < 0.3 || canonical.length === 0) return []
+  if (!Number.isFinite(wallLenM) || wallLenM < 0.3 || !Number.isFinite(wallHeightM) || wallHeightM <= 0.3 || canonical.length === 0) {
+    return []
+  }
   return canonical.map((op) => {
-    const widthM = Math.max(0.45, Math.min(wallLenM - 0.15, op.widthM))
-    const uCenterM = Math.max(widthM / 2 + 0.08, Math.min(wallLenM - widthM / 2 - 0.08, op.uCenterM))
-    const sillYM =
-      op.kind === 'door'
-        ? 0
-        : Math.min(Math.max(0.08, wallHeightM - 0.5), op.framedSillYM)
-    const heightM = Math.max(0.45, Math.min(wallHeightM - sillYM - 0.12, op.heightM))
-    const headYM = Math.min(wallHeightM - 0.1, sillYM + heightM)
+    const maxW = Math.max(0.14, wallLenM - 0.16)
+    const rawW = Number.isFinite(op.widthM) && op.widthM > 0 ? op.widthM : 0.45
+    const widthM = Math.min(maxW, Math.max(Math.min(0.45, maxW), rawW))
+    const minU = Math.min(wallLenM / 2, widthM / 2 + 0.08)
+    const maxU = Math.max(minU, wallLenM - widthM / 2 - 0.08)
+    const rawU = Number.isFinite(op.uCenterM) ? op.uCenterM : wallLenM / 2
+    const uCenterM = Math.max(minU, Math.min(maxU, rawU))
+    const maxSill = Math.max(0, wallHeightM - 0.55)
+    const rawSill = Number.isFinite(op.framedSillYM) ? Math.max(0, op.framedSillYM) : 0
+    const sillYM = op.kind === 'door' ? 0 : Math.min(maxSill, rawSill)
+    const availH = Math.max(0.1, wallHeightM - sillYM - 0.12)
+    const rawH = Number.isFinite(op.heightM) && op.heightM > 0 ? op.heightM : 0.45
+    const heightM = Math.min(availH, Math.max(Math.min(0.45, availH), rawH))
+    const headYM = sillYM + heightM
     return {
       id: op.id,
       wallId: op.wallId,

@@ -26,7 +26,7 @@ import {
   type LumberSpecies,
 } from '../irc/tables'
 import { buildBeamCad, buildIJoistCad, buildTrussCad } from './beams'
-import { buildConnectorCad, getPostCapSeatOffsetM } from './connectors'
+import { buildConnectorCad, getPostBaseEmbedOffsetM, getPostCapSeatOffsetM } from './connectors'
 import {
   createStructuralMaterialPool,
   firestopMaterialForKind,
@@ -158,10 +158,20 @@ export function buildColumnCad(options: ColumnCadOptions = {}): Group {
     colType === 'psl' ||
     colType === 'glulam'
 
+  const cbEmbedOffset = isWood && includeBase ? getPostBaseEmbedOffsetM(baseSku) : 0
+  // Embed CB* anchor legs below yBase whenever the column is live (footingBelowGrade: true) or
+  // rests on an explicit concrete footing; only grounded footingless catalog previews keep baseY = 0.
+  const embedCbBelowGrade = cbEmbedOffset > 0 && (footingBelowGrade || includeFooting)
   const standoffOffset =
-    isWood && includeBase && baseSku.toUpperCase().startsWith('ABU') ? 1.0 * INCHES_TO_METERS : 0
+    isWood && includeBase && baseSku.toUpperCase().startsWith('ABU')
+      ? 1.0 * INCHES_TO_METERS
+      : cbEmbedOffset > 0
+        ? embedCbBelowGrade
+          ? 0.0026 // 7-ga CB bearing plate half-thickness above concrete surface yBase
+          : cbEmbedOffset + 0.0026 // grounded footingless catalog display (y >= 0): seat shaft atop CB bearing plate
+        : 0
   const shaftY0 = yBase + standoffOffset
-  const shaftH = Math.max(0.3, heightM - standoffOffset)
+  const shaftH = Math.max(0.05, heightM - standoffOffset)
 
   switch (colType) {
     case 'wood-solid': {
@@ -333,7 +343,9 @@ export function buildColumnCad(options: ColumnCadOptions = {}): Group {
   // Attach Simpson-class base and cap connectors on wood/engineered columns
   if (isWood && includeBase) {
     const baseConn = buildConnectorCad({ sku: baseSku, pool })
-    baseConn.position.set(0, yBase, 0)
+    // Embed CB* anchor legs below yBase when live or mounted on concrete; grounded footingless catalog stays at yBase
+    const baseY = embedCbBelowGrade ? yBase - cbEmbedOffset : yBase
+    baseConn.position.set(0, baseY, 0)
     g.add(baseConn)
   }
   if (isWood && includeCap) {
@@ -438,7 +450,7 @@ export function buildFirestopCad(options: FirestopCadOptions): Group {
     case 'wall-horizontal-10ft': {
       // Stud cavity framing cutaway with horizontal (or vertical) IRC R302.11(2) fire blocking
       const h = 1.05
-      const clearW = bayW - studT
+      const clearW = Math.max(0.02, bayW - studT)
       // Left & right 2x framing studs
       for (const sx of [-1, 1] as const) {
         addMesh(g, new Mesh(new BoxGeometry(studT, h, cavD), pool.lumberSpf), sx * (bayW / 2), h / 2, 0)
@@ -533,8 +545,8 @@ export function buildFirestopCad(options: FirestopCadOptions): Group {
       const dx = spanX / steps
       const dy = riseY / steps
       for (let s = steps - 1; s >= 0; s--) {
-        shape.lineTo((s + 1) * dx - dx, (s + 1) * dy)
-        shape.lineTo(s * dx, s * dy)
+        shape.lineTo(s * dx, (s + 1) * dy)
+        if (s > 0) shape.lineTo(s * dx, s * dy)
       }
       shape.closePath()
       const strGeo = new ExtrudeGeometry(shape, { depth: studT, bevelEnabled: false })
@@ -563,8 +575,8 @@ export function buildFirestopCad(options: FirestopCadOptions): Group {
 
     case 'chase-chimney-shaft': {
       // Floor-plane chase box packed with non-combustible mineral wool + galvanized retaining angles
-      const chaseW = options.widthM ?? 0.52
-      const chaseD = options.depthM ?? 0.52
+      const chaseW = Math.max(0.08, options.widthM ?? 0.52)
+      const chaseD = Math.max(0.08, options.depthM ?? 0.52)
       const joistH = 9.25 * INCHES_TO_METERS
 
       // Surrounding floor-framing chase rim joists
@@ -753,20 +765,20 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
   switch (assemblyKind) {
     case 'wall-framing': {
       // Complete 8' x 8' IRC exterior wall cutaway with framed window opening (header, jacks, kings, sill, cripples)
-      const len = options.lengthM ?? 8 * FEET_TO_METERS
-      const h = options.heightM ?? 8 * FEET_TO_METERS
-      const studH = h - studT * 3
+      const len = Math.max(1.4, options.lengthM ?? 8 * FEET_TO_METERS)
+      const h = Math.max(1.2, options.heightM ?? 8 * FEET_TO_METERS)
+      const studH = Math.max(0.2, h - studT * 3)
 
       // Pressure-treated bottom sill plate + double top plates
       addMesh(g, new Mesh(new BoxGeometry(len, studT, studD), pool.lumberPt), 0, studT / 2, 0)
       addMesh(g, new Mesh(new BoxGeometry(len, studT, studD), woodMat), 0, h - studT * 1.5, 0)
       addMesh(g, new Mesh(new BoxGeometry(len, studT, studD), woodMat), 0, h - studT * 0.5, 0)
 
-      // Window rough opening centered in wall: 36" wide x 48" tall
-      const roW = 36 * INCHES_TO_METERS
-      const sillY = 32 * INCHES_TO_METERS
-      const headY = 80 * INCHES_TO_METERS
+      // Window rough opening centered in wall: clamped proportionally for short walls (e.g., 1.5 m knee walls)
+      const roW = Math.min(36 * INCHES_TO_METERS, Math.max(0.45, len - studT * 8))
       const headerDepth = 9.25 * INCHES_TO_METERS
+      const headY = Math.min(80 * INCHES_TO_METERS, Math.max(studT + 0.4, h - studT * 2 - headerDepth))
+      const sillY = Math.min(32 * INCHES_TO_METERS, Math.max(studT * 2 + 0.05, headY - 0.35))
 
       // End studs + king studs + jack (trimmer) studs
       const endX = len / 2 - studT / 2
@@ -776,7 +788,7 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
         addMesh(g, new Mesh(new BoxGeometry(studT, studH, studD), woodMat), sx * endX, studT + studH / 2, 0)
         addMesh(g, new Mesh(new BoxGeometry(studT, studH, studD), woodMat), sx * kingX, studT + studH / 2, 0)
         // Jack stud bearing under header
-        const jackH = headY - studT
+        const jackH = Math.max(0.15, headY - studT)
         addMesh(g, new Mesh(new BoxGeometry(studT, jackH, studD), pool.lumberDfl), sx * jackX, studT + jackH / 2, 0)
         // Mid-bay stud between end and king stud
         const midX = (endX + kingX) / 2
@@ -797,8 +809,10 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
       // Double window sill + lower cripple studs
       addMesh(g, new Mesh(new BoxGeometry(roW, studT, studD), woodMat), 0, sillY - studT / 2, 0)
       const crippleH = sillY - studT * 2
-      for (const cx of [-roW * 0.25, 0, roW * 0.25]) {
-        addMesh(g, new Mesh(new BoxGeometry(studT, crippleH, studD), woodMat), cx, studT + crippleH / 2, 0)
+      if (crippleH > 0.02) {
+        for (const cx of [-roW * 0.25, 0, roW * 0.25]) {
+          addMesh(g, new Mesh(new BoxGeometry(studT, crippleH, studD), woodMat), cx, studT + crippleH / 2, 0)
+        }
       }
 
       // Upper cripples above header
@@ -835,13 +849,13 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
       const joistLen = 1.8
       const joistDepth = 11.875 * INCHES_TO_METERS
 
-      // Carrying 2-ply 11-7/8" LVL flush girder along X at z = -joistLen/2
+      // Carrying 2-ply 11-7/8" LVL flush girder along X seated flush against IUS hanger backplates (0 mm gap)
       const girder = buildBeamCad({
         beamId: 'lvl-2-11.875',
         lengthM: spanX,
         pool,
       })
-      girder.position.set(0, 0, -joistLen / 2 - 0.05)
+      girder.position.set(0, 0, -joistLen / 2 - (3.5 * INCHES_TO_METERS) / 2)
       g.add(girder)
 
       // Opposite rim board along X at z = +joistLen/2
@@ -869,7 +883,7 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
         g.add(ijoist)
 
         const hanger = buildConnectorCad({ sku: 'IUS2.56/11.88', pool })
-        hanger.position.set(x, -0.002, -joistLen / 2)
+        hanger.position.set(x, -0.0022, -joistLen / 2)
         g.add(hanger)
       }
 
@@ -910,10 +924,11 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
         truss.position.set(0, plateH, z)
         g.add(truss)
 
-        // H2.5A hurricane ties at both bearing heels
+        // H2.5A hurricane ties at both bearing heels (mirrored inward at +X eave)
         for (const sx of [-1, 1] as const) {
           const tie = buildConnectorCad({ sku: 'H2.5A', pool })
-          tie.position.set(sx * (spanM / 2), plateH - 0.06, z + 0.025)
+          if (sx > 0) tie.rotation.y = Math.PI
+          tie.position.set(sx * (spanM / 2), plateH - 0.06, z + (sx > 0 ? -0.025 : 0.025))
           g.add(tie)
         }
       }
@@ -950,10 +965,10 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
       // Double end hold-down posts + intermediate studs at 16" OC
       for (const sx of [-1, 1] as const) {
         addMesh(g, new Mesh(new BoxGeometry(studT * 2, studH, studD), pool.lumberDfl), sx * (wallW / 2 - studT), stemH + studT + studH / 2, 0)
-        // HDU5-SDS2.5 seismic overturning hold-down bolted at each end post
+        // HDU5-SDS2.5 seismic overturning hold-down bolted flush against inner face of each end post
         const hd = buildConnectorCad({ sku: 'HDU5-SDS2.5', pool })
         hd.rotation.y = sx < 0 ? Math.PI / 2 : -Math.PI / 2
-        hd.position.set(sx * (wallW / 2 - studT * 2 - 0.002), stemH + studT, 0)
+        hd.position.set(sx * (wallW / 2 - studT * 2), stemH + studT, 0)
         g.add(hd)
       }
       for (const ix of [-wallW / 6, wallW / 6]) {
@@ -1009,6 +1024,7 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
         includeCapHardware: true,
         pool,
       })
+      col.rotation.y = Math.PI / 2 // align CCQ66 U-saddle channel along X-spanning girder
       col.position.set(0, 0, 0.48)
       g.add(col)
 
@@ -1017,7 +1033,7 @@ export function buildAssemblyPreviewCad(options: AssemblyPreviewCadOptions): Gro
         lengthM: len * 0.85,
         pool,
       })
-      girder.position.set(0, 1.35, 0.48)
+      girder.position.set(0, 1.3526, 0.48) // flush on top of CCQ66 7-ga bearing plate
       g.add(girder)
       break
     }

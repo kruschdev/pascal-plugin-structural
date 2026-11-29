@@ -122,6 +122,18 @@ export function getPostCapSeatOffsetM(sku: string): number {
 }
 
 /**
+ * Vertical embedment depth (meters) from a cast-in-place `CB*` column base's anchor hooks (`y = 0`)
+ * up to its concrete-surface column bearing plate (`y = embedH`). Shifting a live `CB*` base down
+ * by this offset seats its bearing plate flush at `y = 0` with embedment legs inside the footing below.
+ */
+export function getPostBaseEmbedOffsetM(sku: string): number {
+  if (!sku.toUpperCase().startsWith('CB')) return 0
+  const entry = getConnectorBySku(sku)
+  const baseH = (entry?.dimsIn[1] ?? 6.0) * INCHES_TO_METERS
+  return baseH * 0.46
+}
+
+/**
  * Procedural 3D CAD builder for Simpson-class structural steel connectors.
  * Supports all 10 categories and all 47 catalog SKUs with physically scaled meters (`y >= 0`).
  */

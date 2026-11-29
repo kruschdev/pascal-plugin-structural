@@ -85,24 +85,30 @@ export function buildStructuralBeamGeometry(
 ): Group {
   const group = new Group()
   group.name = `structural-beam-${node.id}`
-  const [sx, sz] = node.start
-  const [ex, ez] = node.end
+  const sx = Number.isFinite(node.start[0]) ? node.start[0] : 0
+  const sz = Number.isFinite(node.start[1]) ? node.start[1] : 0
+  const ex = Number.isFinite(node.end[0]) ? node.end[0] : sx + 1
+  const ez = Number.isFinite(node.end[1]) ? node.end[1] : sz
   const dx = ex - sx
   const dz = ez - sz
-  const lenM = Math.max(0.3, Math.hypot(dx, dz))
-  const yaw = Math.atan2(-dz, dx)
-  const depthM = node.depthIn * INCHES_TO_METERS
+  const rawLenM = Math.hypot(dx, dz)
+  const lenM = Number.isFinite(rawLenM) ? Math.max(0.3, rawLenM) : 1.0
+  const yaw = rawLenM > 1e-6 ? Math.atan2(-dz, dx) : 0
+  const depthIn = Number.isFinite(node.depthIn) && node.depthIn > 0 ? node.depthIn : 11.875
+  const widthIn = Number.isFinite(node.widthIn) && node.widthIn > 0 ? node.widthIn : 3.5
+  const elevY = Number.isFinite(node.elevationY) ? node.elevationY : 2.4
+  const depthM = depthIn * INCHES_TO_METERS
 
   const beamMesh = buildBeamCad({
     family: node.beamType as BeamMaterialFamily,
     lengthM: lenM,
-    widthIn: node.widthIn,
-    depthIn: node.depthIn,
+    widthIn,
+    depthIn,
     plyCount: node.plyCount,
     species: node.species as LumberSpecies,
   })
   // Center beam vertically around `node.elevationY` (buildBeamCad rests at local y = 0..depthM)
-  beamMesh.position.set((sx + ex) / 2, node.elevationY - depthM / 2, (sz + ez) / 2)
+  beamMesh.position.set((sx + ex) / 2, elevY - depthM / 2, (sz + ez) / 2)
   beamMesh.rotation.y = yaw
   group.add(beamMesh)
   return group
@@ -165,7 +171,8 @@ export const structuralBeamRenderDefinition: NodeDefinition<typeof StructuralBea
     snappable: {},
   },
   geometry: buildStructuralBeamGeometry,
-  geometryKey: (n) => JSON.stringify([n.start, n.end, n.elevationY, n.beamType, n.widthIn, n.depthIn, n.plyCount, n.species]),
+  geometryKey: (n) =>
+    JSON.stringify([n.start, n.end, n.elevationY, n.beamType, n.widthIn, n.depthIn, n.plyCount, n.species, n.mountStyle]),
   ports: getStructuralBeamPorts,
   floorplan: buildStructuralBeamFloorplan,
   presentation: {

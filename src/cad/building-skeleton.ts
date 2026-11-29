@@ -51,7 +51,6 @@ import {
   computeLevelBounds,
   extractWallOpenings,
   normalizeCanonicalWallOpenings,
-  resolveWallHeightM,
 } from '../irc/openings'
 import {
   type FloorSystemKind,
@@ -137,6 +136,12 @@ function worldOnWall(
   return [sx + ux * u + nx * nOff, y, sz + uz * u + nz * nOff]
 }
 
+const _strutXAxis = new Vector3()
+const _strutHint = new Vector3()
+const _strutZAxis = new Vector3()
+const _strutYAxis = new Vector3()
+const _strutBasis = new Matrix4()
+
 /**
  * Exact right-handed basis quaternion for a structural member running from `pA` to `pB`,
  * with local +X along `(pB - pA)`, local +Z aligned to `sideHint` (member thickness),
@@ -151,22 +156,24 @@ function strutQuaternion(
   const dy = pB[1] - pA[1]
   const dz = pB[2] - pA[2]
   const length = Math.hypot(dx, dy, dz)
-  if (length < 0.008) return null
+  if (!Number.isFinite(length) || length < 0.008) return null
 
-  const xAxis = new Vector3(dx / length, dy / length, dz / length)
-  const hint = new Vector3(sideHint[0], sideHint[1], sideHint[2])
+  _strutXAxis.set(dx / length, dy / length, dz / length)
+  _strutHint.set(sideHint[0], sideHint[1], sideHint[2])
   // Orthogonalize sideHint against xAxis -> zAxis
-  const dot = hint.dot(xAxis)
-  const zAxis = hint.clone().addScaledVector(xAxis, -dot)
-  if (zAxis.lengthSq() < 1e-6) {
-    zAxis.set(0, 0, 1).addScaledVector(xAxis, -xAxis.z)
-    if (zAxis.lengthSq() < 1e-6) zAxis.set(1, 0, 0)
+  const dot = _strutHint.dot(_strutXAxis)
+  _strutZAxis.copy(_strutHint).addScaledVector(_strutXAxis, -dot)
+  if (_strutZAxis.lengthSq() < 1e-6) {
+    _strutZAxis.set(0, 0, 1).addScaledVector(_strutXAxis, -_strutXAxis.z)
+    if (_strutZAxis.lengthSq() < 1e-6) {
+      _strutZAxis.set(1, 0, 0).addScaledVector(_strutXAxis, -_strutXAxis.x)
+    }
   }
-  zAxis.normalize()
+  _strutZAxis.normalize()
   // Right-hand rule: x × y = z  =>  y = z × x
-  const yAxis = new Vector3().crossVectors(zAxis, xAxis).normalize()
-  const basis = new Matrix4().makeBasis(xAxis, yAxis, zAxis)
-  const quat = new Quaternion().setFromRotationMatrix(basis)
+  _strutYAxis.crossVectors(_strutZAxis, _strutXAxis).normalize()
+  _strutBasis.makeBasis(_strutXAxis, _strutYAxis, _strutZAxis)
+  const quat = new Quaternion().setFromRotationMatrix(_strutBasis)
   return {
     center: [(pA[0] + pB[0]) / 2, (pA[1] + pB[1]) / 2, (pA[2] + pB[2]) / 2],
     length,
@@ -449,7 +456,7 @@ function toCanonicalRoofSegment(seg: ExtractedRoofSegment): CanonicalRoofSegment
   const roofType: RoofSegmentKind = KERNEL_ROOF_KINDS.has(seg.roofType)
     ? (seg.roofType as RoofSegmentKind)
     : 'gable'
-  return {
+  const canonical: CanonicalRoofSegment = {
     id: 'synthetic',
     levelId: null,
     adoptedFromWallLessLevel: false,
@@ -473,6 +480,8 @@ function toCanonicalRoofSegment(seg: ExtractedRoofSegment): CanonicalRoofSegment
     peakY: seg.cy + frame.riseM,
     overhangM: seg.overhangM,
   }
+  seg.canonical = canonical
+  return canonical
 }
 
 /**
@@ -484,10 +493,6 @@ function evaluateRoofSurfaceY(seg: ExtractedRoofSegment, wx: number, wz: number)
     clampOverhangToEave: false,
     footprintPadM: 0.02,
   })
-}
-
-function roofSegmentPeakY(seg: ExtractedRoofSegment): number {
-  return seg.cy + resolveCanonicalRoofFrame(seg).riseM
 }
 
 /**
@@ -522,12 +527,17 @@ function findDominatingHostRoofs(
         (otherArea > segArea + 0.1 || (Math.abs(otherArea - segArea) <= 0.1 && oIdx < segIdx)))
     if (!dominates) continue
 
-    // Verify 2D plan overlap on a 5x5 grid over `seg`
+    // Verify 2D plan overlap on a 5x5 grid over `seg` (including eave overhangs)
+    const sampleHalfW =
+      seg.roofType === 'gable' || seg.roofType === 'shed'
+        ? segFrame.halfW
+        : segFrame.halfW + seg.overhangM
+    const sampleHalfRun = segFrame.halfRun + seg.overhangM
     let overlaps = false
     for (let ix = -2; ix <= 2 && !overlaps; ix++) {
-      const lx = segFrame.halfW * (ix / 2)
+      const lx = sampleHalfW * (ix / 2)
       for (let iz = -2; iz <= 2 && !overlaps; iz++) {
-        const lz = segFrame.halfRun * (iz / 2)
+        const lz = sampleHalfRun * (iz / 2)
         const wx = seg.cx + lx * cosR + lz * sinR
         const wz = seg.cz - lx * sinR + lz * cosR
         if (evaluateRoofSurfaceY(other, wx, wz) !== null) overlaps = true
@@ -803,7 +813,10 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
   const floorSystem = (assembly.floorSystem as FloorSystemKind | undefined) ?? 'tji-ijoist'
   const roofSystem = (assembly.roofSystem as RoofSystemKind | undefined) ?? 'stick-rafter'
   const joistDepthIn =
-    typeof assembly.joistDepthIn === 'number' && assembly.joistDepthIn >= 5.5
+    typeof assembly.joistDepthIn === 'number' &&
+    Number.isFinite(assembly.joistDepthIn) &&
+    assembly.joistDepthIn >= 5.5 &&
+    assembly.joistDepthIn <= 36
       ? assembly.joistDepthIn
       : 11.875
   const vis = (assembly.visibleSystems as Record<string, boolean> | undefined) ?? {}
@@ -937,10 +950,12 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
   // ============================================================================
   // 1. WALL FRAMING + FRAMED OPENINGS + FOUNDATION + DISTRIBUTED WALL HARDWARE
   // ============================================================================
-  const anatomy = compileBuildingAnatomy(nodes as Readonly<Record<string, KernelSceneNodeLike>>)
   const canonicalWallsById = new Map<string, CanonicalWall>()
-  for (const cw of anatomy.getWalls(levelId)) {
-    canonicalWallsById.set(cw.id, cw)
+  if (showWalls) {
+    const anatomy = compileBuildingAnatomy(nodes as Readonly<Record<string, KernelSceneNodeLike>>)
+    for (const cw of anatomy.getWalls(levelId)) {
+      canonicalWallsById.set(cw.id, cw)
+    }
   }
   const fdnTopOffset = showFloor ? jDepthM + 0.02 : 0.02
   const emitFoundation = showFoundation && isLowestWalledLevelInBuilding(nodes, levelId)
@@ -1010,10 +1025,18 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
     pushWallBox('lumber', sx, sz, ux, uz, nx, nz, rotY, wallLenM / 2, baseY + wallH - PLATE_THICK_M * 0.5, wallLenM, PLATE_THICK_M, studDepthM)
     pushWallBox('lumber', sx, sz, ux, uz, nx, nz, rotY, wallLenM / 2, baseY + wallH - PLATE_THICK_M * 1.5, wallLenM, PLATE_THICK_M, studDepthM)
 
-    // PT Bottom mudsill plate — interrupted cleanly across door openings
+    // PT Bottom mudsill plate — interrupted cleanly across door openings (clamped identically to jack/king bounds)
     const doorRanges = openings
       .filter((o) => o.kind === 'door')
-      .map((o) => [Math.max(0, o.uCenterM - o.widthM / 2), Math.min(wallLenM, o.uCenterM + o.widthM / 2)] as [number, number])
+      .map((o) => {
+        const halfW = o.widthM / 2
+        const jacksEachEnd = o.widthM > 1.52 ? 2 : 1
+        const minMargin = Math.min(wallLenM * 0.2, STUD_THICK_M * (jacksEachEnd + 3))
+        const uLeft = Math.max(minMargin, o.uCenterM - halfW)
+        const uRight = Math.min(wallLenM - minMargin, o.uCenterM + halfW)
+        return [uLeft, uRight] as [number, number]
+      })
+      .filter(([u0, u1]) => u1 - u0 >= 0.35)
       .sort((a, b) => a[0] - b[0])
 
     let sillCursor = 0
@@ -1363,7 +1386,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
               const p0: [number, number, number] = spanAlongX ? [cx + u0, y0, cz] : [cx, y0, cz + u0]
               const p1: [number, number, number] = spanAlongX ? [cx + u1, y1, cz] : [cx, y1, cz + u1]
               pushStrut('lumber', p0, p1, 0.038, 0.065, sideHint)
-              if (bi > 0) {
+              if (showConnectors && bi > 0) {
                 boxes.push({ bucket: 'galv-steel', center: p0, size: [0.065, 0.045, chordW + 0.008], rotY })
               }
             }
@@ -1423,7 +1446,9 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
           const r = Math.min(seg.widthM, seg.depthM) / 2
           if (Math.hypot(lx, lz) <= Math.max(0.1, r + seg.overhangM + extraMargin)) return true
         } else {
-          const halfX = Math.max(0.1, seg.widthM / 2 + seg.overhangM + extraMargin)
+          // Gable & shed roofs overhang only along ±Z eaves (not ±X rake ends); hip/dutch/mansard overhang all 4 sides
+          const xOverhang = seg.roofType === 'gable' || seg.roofType === 'shed' ? 0 : seg.overhangM
+          const halfX = Math.max(0.1, seg.widthM / 2 + xOverhang + extraMargin)
           const halfZ = Math.max(0.1, seg.depthM / 2 + seg.overhangM + extraMargin)
           if (Math.abs(lx) <= halfX && Math.abs(lz) <= halfZ) return true
         }
@@ -1677,18 +1702,29 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
                 }
               }
               for (const [a0, a1] of intervals) {
-                const jLen = a1 - a0 - memberThickM
+                const trimStart = Math.abs(a0 - s0) < 1e-4 ? memberThickM : 0
+                const trimEnd = Math.abs(a1 - s1) < 1e-4 ? memberThickM : 0
+                const t0 = a0 + trimStart
+                const t1 = a1 - trimEnd
+                const jLen = t1 - t0
                 if (jLen < 0.2) continue
-                const mid = (a0 + a1) / 2
+                const mid = (t0 + t1) / 2
                 const cx = spanAlongX ? mid : pos
                 const cz = spanAlongX ? pos : mid
                 boxes.push({ bucket: 'lumber', center: [cx, deckCenterY, cz], size: [jLen, flatDepthM, memberThickM], rotY })
                 if (showConnectors) {
                   const endOff = jLen / 2 - 0.02
-                  for (const dir of [-1, 1]) {
+                  const startIsWall = trimStart > 0
+                  const endIsWall = trimEnd > 0
+                  for (const [dir, isWall] of [[-1, startIsWall], [1, endIsWall]] as const) {
                     const hx = spanAlongX ? cx + dir * endOff : cx
                     const hz = spanAlongX ? cz : cz + dir * endOff
-                    boxes.push({ bucket: 'galv-steel', center: [hx, deckBaseY + 0.02, hz], size: [0.056, 0.14, 0.06], rotY })
+                    boxes.push({
+                      bucket: 'galv-steel',
+                      center: [hx, isWall ? deckBaseY + 0.02 : deckCenterY, hz],
+                      size: isWall ? [0.056, 0.14, 0.06] : [0.05, flatDepthM * 0.72, 0.072],
+                      rotY,
+                    })
                   }
                 }
               }
@@ -1744,9 +1780,9 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
                   rotY: headerRotY,
                 })
               }
-              // Galvanized heavy header hangers at trimmer connections
+              // Galvanized heavy header hangers seated flush against inner trimmer faces
               if (showConnectors) {
-                for (const tEdge of [oMinTrans + 0.02, oMaxTrans - 0.02]) {
+                for (const tEdge of [oMinTrans, oMaxTrans]) {
                   const hx = spanAlongX ? end.edge + end.dir * memberThickM : tEdge
                   const hz = spanAlongX ? tEdge : end.edge + end.dir * memberThickM
                   boxes.push({
@@ -1901,10 +1937,10 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
         for (const node of allVals) {
           if (node.type !== 'roof-segment') continue
           const segPos = Array.isArray(node.position) ? (node.position as number[]) : [0, 0, 0]
-          let px = typeof segPos[0] === 'number' ? segPos[0] : 0
-          let py = typeof segPos[1] === 'number' ? segPos[1] : 0
-          let pz = typeof segPos[2] === 'number' ? segPos[2] : 0
-          let yaw = typeof node.rotation === 'number' ? node.rotation : 0
+          let px = typeof segPos[0] === 'number' && Number.isFinite(segPos[0]) ? segPos[0] : 0
+          let py = typeof segPos[1] === 'number' && Number.isFinite(segPos[1]) ? segPos[1] : 0
+          let pz = typeof segPos[2] === 'number' && Number.isFinite(segPos[2]) ? segPos[2] : 0
+          let yaw = typeof node.rotation === 'number' && Number.isFinite(node.rotation) ? node.rotation : 0
           let curParentId = typeof node.parentId === 'string' ? node.parentId : null
           let directOnUpper = false
           for (let hop = 0; hop < 6 && curParentId; hop++) {
@@ -1915,23 +1951,26 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
             const p = nodes[curParentId]
             if (!p || p.type === 'level') break
             if (p.type === 'roof') {
-              const rot = typeof p.rotation === 'number' ? p.rotation : 0
+              const rot = typeof p.rotation === 'number' && Number.isFinite(p.rotation) ? p.rotation : 0
               const rp = Array.isArray(p.position) ? (p.position as number[]) : [0, 0, 0]
               const c = Math.cos(rot)
               const s = Math.sin(rot)
               const nx = px * c + pz * s
               const nz = -px * s + pz * c
-              px = nx + (typeof rp[0] === 'number' ? rp[0] : 0)
-              py += typeof rp[1] === 'number' ? rp[1] : 0
-              pz = nz + (typeof rp[2] === 'number' ? rp[2] : 0)
+              px = nx + (typeof rp[0] === 'number' && Number.isFinite(rp[0]) ? rp[0] : 0)
+              py += typeof rp[1] === 'number' && Number.isFinite(rp[1]) ? rp[1] : 0
+              pz = nz + (typeof rp[2] === 'number' && Number.isFinite(rp[2]) ? rp[2] : 0)
               yaw += rot
             }
             curParentId = typeof p.parentId === 'string' ? p.parentId : null
           }
           if (!directOnUpper || py > 0.05) continue
-          const widthM = typeof node.width === 'number' && node.width > 0.2 ? node.width : 6.0
-          const depthM = typeof node.depth === 'number' && node.depth > 0.2 ? node.depth : 6.0
-          const overhangM = typeof node.overhang === 'number' && node.overhang >= 0 ? node.overhang : 0.35
+          const widthM = typeof node.width === 'number' && Number.isFinite(node.width) && node.width > 0.2 ? node.width : 6.0
+          const depthM = typeof node.depth === 'number' && Number.isFinite(node.depth) && node.depth > 0.2 ? node.depth : 6.0
+          const overhangM =
+            typeof node.overhang === 'number' && Number.isFinite(node.overhang) && node.overhang >= 0
+              ? node.overhang
+              : 0.35
           explicitCoverRoofs.push({
             cx: px,
             cy: lowerBaseY,
@@ -2512,18 +2551,64 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
                 isPointAboveHosts(pWallS, 0.08) &&
                 isPointAboveHosts(toWorld(lx, 0.06, 0), 0.08))
             if (roofSystem !== 'ridge-beam-cathedral' && ceilingAboveHosts) {
-              pushClippedStrut('lumber', pWallN, pWallS, 0.14, memberThickM, ridgeAxisWorld, 0.12)
+              if (roofSystem === 'scissor-truss') {
+                const scPeak = toWorld(lx, riseM * 0.45, 0)
+                pushClippedStrut('lumber', pWallN, scPeak, 0.089, memberThickM, ridgeAxisWorld, 0.12)
+                pushClippedStrut('lumber', scPeak, pWallS, 0.089, memberThickM, ridgeAxisWorld, 0.12)
+              } else {
+                pushClippedStrut('lumber', pWallN, pWallS, 0.14, memberThickM, ridgeAxisWorld, 0.12)
+              }
             }
             if (isTruss) {
               const pPeak = toWorld(lx, riseM, 0)
               const pMidN = toWorld(lx, riseM * 0.5, -halfRun * 0.5)
               const pMidS = toWorld(lx, riseM * 0.5, halfRun * 0.5)
-              const pBotN = toWorld(lx, 0.06, -halfRun / 3)
-              const pBotS = toWorld(lx, 0.06, halfRun / 3)
-              pushClippedStrut('lumber', pBotN, pMidN, 0.089, memberThickM, ridgeAxisWorld, 0.12)
-              pushClippedStrut('lumber', pBotN, pPeak, 0.089, memberThickM, ridgeAxisWorld, 0.12)
-              pushClippedStrut('lumber', pBotS, pPeak, 0.089, memberThickM, ridgeAxisWorld, 0.12)
-              pushClippedStrut('lumber', pBotS, pMidS, 0.089, memberThickM, ridgeAxisWorld, 0.12)
+              const botY =
+                roofSystem === 'scissor-truss'
+                  ? 0.06 + (2 / 3) * (riseM * 0.45 - 0.06)
+                  : 0.06
+              const pBotN = toWorld(lx, botY, -halfRun / 3)
+              const pBotS = toWorld(lx, botY, halfRun / 3)
+              if (roofSystem === 'attic-truss') {
+                const roomZ = halfRun * 0.45
+                const roomTopY = riseM * (1 - 0.45)
+                pushClippedStrut('lumber', toWorld(lx, 0.06, -roomZ), toWorld(lx, roomTopY, -roomZ), 0.089, memberThickM, ridgeAxisWorld, 0.12)
+                pushClippedStrut('lumber', toWorld(lx, 0.06, roomZ), toWorld(lx, roomTopY, roomZ), 0.089, memberThickM, ridgeAxisWorld, 0.12)
+                pushClippedStrut('lumber', toWorld(lx, roomTopY, -roomZ), toWorld(lx, roomTopY, roomZ), 0.089, memberThickM, ridgeAxisWorld, 0.12)
+              } else {
+                pushClippedStrut('lumber', pBotN, pMidN, 0.089, memberThickM, ridgeAxisWorld, 0.12)
+                pushClippedStrut('lumber', pBotN, pPeak, 0.089, memberThickM, ridgeAxisWorld, 0.12)
+                pushClippedStrut('lumber', pBotS, pPeak, 0.089, memberThickM, ridgeAxisWorld, 0.12)
+                pushClippedStrut('lumber', pBotS, pMidS, 0.089, memberThickM, ridgeAxisWorld, 0.12)
+              }
+              if (showConnectors) {
+                const pPeakPlate = toWorld(lx, riseM - 0.06, 0)
+                const pHeelN = toWorld(lx, 0.07, -halfRun + 0.14)
+                const pHeelS = toWorld(lx, 0.07, halfRun - 0.14)
+                if (isPointAboveHosts(pPeakPlate, 0.08) && inFootprint(pPeakPlate, 0.15)) {
+                  boxes.push({ bucket: 'galv-steel', center: pPeakPlate, size: [0.048, 0.14, 0.22], rotY: effYaw })
+                }
+                if (isPointAboveHosts(pHeelN, 0.08) && inFootprint(pHeelN, 0.15)) {
+                  boxes.push({ bucket: 'galv-steel', center: pHeelN, size: [0.048, 0.10, 0.20], rotY: effYaw })
+                }
+                if (isPointAboveHosts(pHeelS, 0.08) && inFootprint(pHeelS, 0.15)) {
+                  boxes.push({ bucket: 'galv-steel', center: pHeelS, size: [0.048, 0.10, 0.20], rotY: effYaw })
+                }
+                const hipGussets: Vec3Tuple[] =
+                  roofSystem === 'attic-truss'
+                    ? [
+                        toWorld(lx, 0.06, -halfRun * 0.45),
+                        toWorld(lx, 0.06, halfRun * 0.45),
+                        toWorld(lx, riseM * 0.55, -halfRun * 0.45),
+                        toWorld(lx, riseM * 0.55, halfRun * 0.45),
+                      ]
+                    : [pBotN, pBotS]
+                for (const gp of hipGussets) {
+                  if (isPointAboveHosts(gp, 0.05) && inFootprint(gp, 0.15)) {
+                    boxes.push({ bucket: 'galv-steel', center: gp, size: [0.048, 0.11, 0.14], rotY: effYaw })
+                  }
+                }
+              }
             } else if (roofSystem === 'stick-rafter' && si % 2 === 0 && halfRun > 1.2) {
               const tieZ = halfRun * 0.34
               const tieY = riseM * 0.66
@@ -2702,6 +2787,9 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
           for (const ss of subSegs) {
             pushStrut('lumber', ss.start, ss.end, depthM, memberThickM, ridgeAxisWorld)
           }
+          if (valleyPts && isOverFramed && clip.clippedEnd && subSegs.length > 0) {
+            valleyPts.push(clip.end)
+          }
           return subSegs.length > 0
         }
 
@@ -2738,12 +2826,15 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
         }
 
         if (isTruss) {
-          // Exact airtight Fink W-truss triangulation:
-          // Top midpoints MN, MS; bottom third-points BN, BS; peak P
+          // Exact airtight Fink / Scissor / Attic truss triangulation:
+          // Top midpoints MN, MS; bottom third-points BN, BS (interpolated onto scissor chord!); peak P
           const pPeak = toWorld(lx, riseM, 0)
           const pMidN = toWorld(lx, riseM * 0.5, -halfRun * 0.5)
           const pMidS = toWorld(lx, riseM * 0.5, halfRun * 0.5)
-          const botY = roofSystem === 'scissor-truss' ? riseM * 0.22 : 0.06
+          const botY =
+            roofSystem === 'scissor-truss'
+              ? 0.06 + (2 / 3) * (riseM * 0.45 - 0.06)
+              : 0.06
           const pBotN = toWorld(lx, botY, -halfRun / 3)
           const pBotS = toWorld(lx, botY, halfRun / 3)
 
@@ -2774,24 +2865,34 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
             pushClippedWeb(pBotS, pMidS)
           }
 
-          // Galvanized steel truss gusset connector plates at Peak, Heels & Panel Points (only where above host roofs & inside footprint)
-          const pPeakPlate = toWorld(lx, riseM - 0.06, 0)
-          const pHeelN = toWorld(lx, 0.07, -halfRun + 0.14)
-          const pHeelS = toWorld(lx, 0.07, halfRun - 0.14)
-          if (isPointAboveHosts(pPeakPlate, 0.08) && inFootprint(pPeakPlate, 0.15)) {
-            boxes.push({ bucket: 'galv-steel', center: pPeakPlate, size: [0.048, 0.14, 0.22], rotY: effYaw })
-          }
-          if (isPointAboveHosts(pHeelN, 0.08) && inFootprint(pHeelN, 0.15)) {
-            boxes.push({ bucket: 'galv-steel', center: pHeelN, size: [0.048, 0.10, 0.20], rotY: effYaw })
-          }
-          if (isPointAboveHosts(pHeelS, 0.08) && inFootprint(pHeelS, 0.15)) {
-            boxes.push({ bucket: 'galv-steel', center: pHeelS, size: [0.048, 0.10, 0.20], rotY: effYaw })
-          }
-          if (isPointAboveHosts(pBotN, 0.05) && inFootprint(pBotN, 0.15)) {
-            boxes.push({ bucket: 'galv-steel', center: pBotN, size: [0.048, 0.11, 0.14], rotY: effYaw })
-          }
-          if (isPointAboveHosts(pBotS, 0.05) && inFootprint(pBotS, 0.15)) {
-            boxes.push({ bucket: 'galv-steel', center: pBotS, size: [0.048, 0.11, 0.14], rotY: effYaw })
+          // Galvanized steel truss gusset connector plates at Peak, Heels & actual Panel/Knee Points (gated on showConnectors)
+          if (showConnectors) {
+            const pPeakPlate = toWorld(lx, riseM - 0.06, 0)
+            const pHeelN = toWorld(lx, 0.07, -halfRun + 0.14)
+            const pHeelS = toWorld(lx, 0.07, halfRun - 0.14)
+            if (isPointAboveHosts(pPeakPlate, 0.08) && inFootprint(pPeakPlate, 0.15)) {
+              boxes.push({ bucket: 'galv-steel', center: pPeakPlate, size: [0.048, 0.14, 0.22], rotY: effYaw })
+            }
+            if (isPointAboveHosts(pHeelN, 0.08) && inFootprint(pHeelN, 0.15)) {
+              boxes.push({ bucket: 'galv-steel', center: pHeelN, size: [0.048, 0.10, 0.20], rotY: effYaw })
+            }
+            if (isPointAboveHosts(pHeelS, 0.08) && inFootprint(pHeelS, 0.15)) {
+              boxes.push({ bucket: 'galv-steel', center: pHeelS, size: [0.048, 0.10, 0.20], rotY: effYaw })
+            }
+            const panelGussets: Vec3Tuple[] =
+              roofSystem === 'attic-truss'
+                ? [
+                    toWorld(lx, 0.06, -halfRun * 0.45),
+                    toWorld(lx, 0.06, halfRun * 0.45),
+                    toWorld(lx, riseM * 0.55, -halfRun * 0.45),
+                    toWorld(lx, riseM * 0.55, halfRun * 0.45),
+                  ]
+                : [pBotN, pBotS]
+            for (const gp of panelGussets) {
+              if (isPointAboveHosts(gp, 0.05) && inFootprint(gp, 0.15)) {
+                boxes.push({ bucket: 'galv-steel', center: gp, size: [0.048, 0.11, 0.14], rotY: effYaw })
+              }
+            }
           }
         } else if (roofSystem === 'stick-rafter' && i % 2 === 0 && halfRun > 1.2) {
           // Upper-third collar tie per IRC R802.4.6 (only emit when fully clear above host roof & inside enclosed footprint)
@@ -2874,17 +2975,37 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
         const endTouchesHost =
           ridgeClip.clippedEnd || (endHostY !== null && Math.abs(ridgeClip.end[1] - endHostY) <= 0.08)
 
+        const ridgeMidX = (ridgeClip.start[0] + ridgeClip.end[0]) / 2
+        const ridgeMidZ = (ridgeClip.start[2] + ridgeClip.end[2]) / 2
+        const ridgeDirX = ridgeClip.end[0] - ridgeClip.start[0]
+        const ridgeDirZ = ridgeClip.end[2] - ridgeClip.start[2]
+        const lowestOf = (arr: Vec3Tuple[]): Vec3Tuple => {
+          let best = arr[0]!
+          for (const pt of arr) {
+            if (pt[1] < best[1]) best = pt
+          }
+          return best
+        }
+
         const emitValleySleeper = (pts: Vec3Tuple[]) => {
           if (pts.length === 0) return
-          let lowPt = pts[0]!
+          const lowPt = lowestOf(pts)
           let highPt = pts[0]!
           for (const pt of pts) {
-            if (pt[1] < lowPt[1]) lowPt = pt
             if (pt[1] > highPt[1]) highPt = pt
           }
           const pairs: Array<[Vec3Tuple, Vec3Tuple]> = []
           if (startTouchesHost && endTouchesHost) {
-            pairs.push([ridgeClip.start, lowPt], [lowPt, ridgeClip.end])
+            // Partition valley points by ridge midpoint so each wing connects to its OWN eave corner
+            const startSide = pts.filter(
+              (pt) => (pt[0] - ridgeMidX) * ridgeDirX + (pt[2] - ridgeMidZ) * ridgeDirZ <= 0,
+            )
+            const endSide = pts.filter(
+              (pt) => (pt[0] - ridgeMidX) * ridgeDirX + (pt[2] - ridgeMidZ) * ridgeDirZ > 0,
+            )
+            const lowStart = startSide.length > 0 ? lowestOf(startSide) : lowPt
+            const lowEnd = endSide.length > 0 ? lowestOf(endSide) : lowPt
+            pairs.push([ridgeClip.start, lowStart], [lowEnd, ridgeClip.end])
           } else if (startTouchesHost) {
             pairs.push([ridgeClip.start, lowPt])
           } else if (endTouchesHost) {
@@ -2894,7 +3015,13 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
           }
           for (const [p0, p1] of pairs) {
             if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]) >= 0.25) {
-              pushStrut('header-lvl', p0, p1, 0.14, 0.05, slopeAxisWorld)
+              if (fpClip) {
+                for (const ss of clipSegmentToFootprint3D(p0, p1, (x, z) => fpClip(x, z, seg.overhangM), 0.14)) {
+                  pushStrut('header-lvl', ss.start, ss.end, 0.14, 0.05, slopeAxisWorld)
+                }
+              } else {
+                pushStrut('header-lvl', p0, p1, 0.14, 0.05, slopeAxisWorld)
+              }
             }
           }
         }
@@ -2907,8 +3034,26 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
   // ============================================================================
   // 4. BATCH INTO INSTANCED MESHES (<= 8 DRAW CALLS FOR THE ENTIRE HOUSE!)
   // ============================================================================
+  const isFiniteBox = (m: MemberBox): boolean =>
+    Number.isFinite(m.center[0]) &&
+    Number.isFinite(m.center[1]) &&
+    Number.isFinite(m.center[2]) &&
+    Number.isFinite(m.size[0]) &&
+    Number.isFinite(m.size[1]) &&
+    Number.isFinite(m.size[2]) &&
+    m.size[0] > 0 &&
+    m.size[1] > 0 &&
+    m.size[2] > 0 &&
+    (m.quat
+      ? Number.isFinite(m.quat.x) &&
+        Number.isFinite(m.quat.y) &&
+        Number.isFinite(m.quat.z) &&
+        Number.isFinite(m.quat.w)
+      : m.rotY === undefined || Number.isFinite(m.rotY))
+
   const byBucket = new Map<BucketId, MemberBox[]>()
   for (const b of boxes) {
+    if (!isFiniteBox(b)) continue
     const arr = byBucket.get(b.bucket)
     if (arr) arr.push(b)
     else byBucket.set(b.bucket, [b])
@@ -2945,6 +3090,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
       inst.setMatrixAt(i, mat4)
     }
     inst.instanceMatrix.needsUpdate = true
+    inst.computeBoundingBox()
     inst.computeBoundingSphere()
     group.add(inst)
   }

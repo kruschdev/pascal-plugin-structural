@@ -59,12 +59,16 @@ export const StructuralFirestopNode = BaseNode.extend({
 export type StructuralFirestopNode = z.infer<typeof StructuralFirestopNode>
 
 export function getStructuralFirestopPorts(node: StructuralFirestopNode): NodePort[] {
-  const [sx, sz] = node.start
-  const [ex, ez] = node.end
+  const sx = Number.isFinite(node.start[0]) ? node.start[0] : 0
+  const sz = Number.isFinite(node.start[1]) ? node.start[1] : 0
+  const ex = Number.isFinite(node.end[0]) ? node.end[0] : sx + 1
+  const ez = Number.isFinite(node.end[1]) ? node.end[1] : sz
+  const elevY = Number.isFinite(node.elevationY) ? node.elevationY : 2.4
+  const heightM = Number.isFinite(node.heightM) && node.heightM > 0 ? node.heightM : 0.3
   return [
     {
       id: 'center',
-      position: [(sx + ex) / 2, node.elevationY, (sz + ez) / 2],
+      position: [(sx + ex) / 2, elevY + heightM / 2, (sz + ez) / 2],
       direction: [0, 1, 0],
       diameter: node.thicknessM,
       system: 'structural',
@@ -78,22 +82,28 @@ export function buildStructuralFirestopGeometry(
 ): Group {
   const group = new Group()
   group.name = `structural-firestop-${node.id}`
-  const [sx, sz] = node.start
-  const [ex, ez] = node.end
+  const sx = Number.isFinite(node.start[0]) ? node.start[0] : 0
+  const sz = Number.isFinite(node.start[1]) ? node.start[1] : 0
+  const ex = Number.isFinite(node.end[0]) ? node.end[0] : sx + 1
+  const ez = Number.isFinite(node.end[1]) ? node.end[1] : sz
   const dx = ex - sx
   const dz = ez - sz
-  const lenM = Math.max(0.15, Math.hypot(dx, dz))
-  const yaw = Math.atan2(-dz, dx)
+  const rawLenM = Math.hypot(dx, dz)
+  const lenM = Number.isFinite(rawLenM) ? Math.max(0.15, rawLenM) : 1.0
+  const yaw = rawLenM > 1e-6 ? Math.atan2(-dz, dx) : 0
+  const elevY = Number.isFinite(node.elevationY) ? node.elevationY : 2.4
+  const heightM = Number.isFinite(node.heightM) && node.heightM > 0 ? node.heightM : 0.3
+  const thicknessM = Number.isFinite(node.thicknessM) && node.thicknessM > 0 ? node.thicknessM : 0.089
 
   const mesh = buildFirestopCad({
     firestopKind: node.firestopKind as FirestopKind,
     material: node.material as FirestopMaterial,
     widthM: lenM,
-    heightM: node.heightM,
-    depthM: node.thicknessM,
+    heightM,
+    depthM: thicknessM,
     mode: 'live',
   })
-  mesh.position.set((sx + ex) / 2, node.elevationY, (sz + ez) / 2)
+  mesh.position.set((sx + ex) / 2, elevY, (sz + ez) / 2)
   mesh.rotation.y = yaw
   group.add(mesh)
   return group
