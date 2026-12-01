@@ -70,9 +70,17 @@ export default function StructuralScheduleView() {
     [auditRecord, designOverride],
   )
 
-  const copyText = (label: string, content: string) => {
-    navigator.clipboard?.writeText(content).catch(() => {})
-    setCopiedMsg(`Copied ${label}`)
+  const copyText = async (label: string, content: string) => {
+    if (!navigator?.clipboard?.writeText) {
+      setCopiedMsg(`Clipboard unavailable`)
+    } else {
+      try {
+        await navigator.clipboard.writeText(content)
+        setCopiedMsg(`Copied ${label}`)
+      } catch {
+        setCopiedMsg(`Copy failed`)
+      }
+    }
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     copyTimerRef.current = setTimeout(() => {
       setCopiedMsg(null)

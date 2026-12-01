@@ -303,7 +303,11 @@ function resolveCanonicalRoofFrame(seg: ExtractedRoofSegment): CanonicalRoofFram
 type Vec3Tuple = [number, number, number]
 
 const OUTDOOR_SLAB_RE =
-  /\b(pool|swimming|piscine|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving|canopy|awning|overhang|trellis|pergola)\b/i
+  /\b(pool|swimming|piscine|water|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving|turf|grass|landscape|ground|canopy|awning|overhang|trellis|pergola)\b/i
+
+function outdoorNodeLabel(node: SceneNodeLike): string {
+  return `${String(node.name ?? '')} ${String(node.category ?? '')} ${String(node.roomCategory ?? '')} ${String(node.role ?? '')} ${String(node.material ?? '')}`
+}
 
 function toCanonicalWallSeg(
   id: string,
@@ -352,6 +356,7 @@ function isOutdoorOrUnwalledSlab(
   outdoorZonePolys: ReadonlyArray<ReadonlyArray<Vec2>>,
   baseWallElev: number,
 ): boolean {
+  if (OUTDOOR_SLAB_RE.test(outdoorNodeLabel(slab))) return true
   return kernelIsOutdoorOrUnwalledSlab(
     slab as KernelSceneNodeLike,
     wallSegs,
@@ -897,14 +902,14 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
   const indoorZonePolys: Array<ReadonlyArray<Vec2>> = []
   for (const z of levelZones) {
     const poly = z.polygon as ReadonlyArray<Vec2>
-    if (OUTDOOR_SLAB_RE.test(String(z.name ?? ''))) outdoorZonePolys.push(poly)
+    if (OUTDOOR_SLAB_RE.test(outdoorNodeLabel(z))) outdoorZonePolys.push(poly)
     else indoorZonePolys.push(poly)
   }
   const interiorSlabs = slabs.filter((s) => {
     if (s.visible === false) return false
     const slabElev = typeof s.elevation === 'number' && Number.isFinite(s.elevation) ? s.elevation : 0
     if (levelId !== null && slabElev >= baseWallElev + Math.max(1.2, defaultWallHeightM - 0.35)) return false
-    if (OUTDOOR_SLAB_RE.test(String(s.name ?? ''))) return false
+    if (OUTDOOR_SLAB_RE.test(outdoorNodeLabel(s))) return false
     return !isOutdoorOrUnwalledSlab(s, visibleWallSegs, outdoorZonePolys, baseWallElev)
   })
 
@@ -1138,8 +1143,11 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
             const bs = hb.start as Vec2 | undefined
             const be = hb.end as Vec2 | undefined
             if (!Array.isArray(bs) || !Array.isArray(be)) return false
-            const bmx = (bs[0] + be[0]) / 2
-            const bmz = (bs[1] + be[1]) / 2
+            const hbPos = Array.isArray(hb.position) ? hb.position : null
+            const hbDx = hbPos && typeof hbPos[0] === 'number' && Number.isFinite(hbPos[0]) ? hbPos[0] : 0
+            const hbDz = hbPos && typeof hbPos[2] === 'number' && Number.isFinite(hbPos[2]) ? hbPos[2] : 0
+            const bmx = (bs[0] + be[0]) / 2 + hbDx
+            const bmz = (bs[1] + be[1]) / 2 + hbDz
             return Math.hypot(bmx - opMidWorld[0], bmz - opMidWorld[2]) <= 0.45
           }),
         )
@@ -1883,7 +1891,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
       for (const z of lowerNodes) {
         if ((z.type === 'zone' || z.type === 'room') && z.visible !== false && Array.isArray(z.polygon) && (z.polygon as Vec2[]).length >= 3) {
           const poly = z.polygon as ReadonlyArray<Vec2>
-          if (OUTDOOR_SLAB_RE.test(String(z.name ?? ''))) lowerOutdoorPolys.push(poly)
+          if (OUTDOOR_SLAB_RE.test(outdoorNodeLabel(z))) lowerOutdoorPolys.push(poly)
           else lowerIndoorPolys.push(poly)
         }
       }
@@ -1927,7 +1935,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
             n.visible !== false &&
             Array.isArray(n.polygon) &&
             (n.polygon as Vec2[]).length >= 3 &&
-            !OUTDOOR_SLAB_RE.test(String(n.name ?? ''))
+            !OUTDOOR_SLAB_RE.test(outdoorNodeLabel(n))
           ) {
             upperCoverPolys.push(n.polygon as ReadonlyArray<Vec2>)
           }
@@ -2427,15 +2435,15 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
           const lx = -halfW + (effWidth * i) / Math.max(1, count - 1)
           const pHigh = toWorld(lx, riseM + seg.overhangM * slopeTan, -halfRun - seg.overhangM)
           const pLow = toWorld(lx, -seg.overhangM * slopeTan, halfRun + seg.overhangM)
-          const clipped = clipSegmentAboveHosts(pHigh, pLow, hostRoofs, 0.015)
-          if (!clipped) continue
-          pushStrut('lumber', clipped.start, clipped.end, chordDepthM, memberThickM, ridgeAxisWorld)
-          if (showConnectors) {
-            if (!clipped.clippedStart) {
-              boxes.push({ bucket: 'galv-steel', center: toWorld(lx, riseM, -halfRun + 0.04), size: [0.056, 0.14, 0.06], rotY: effYaw })
+          const emitted = pushClippedStrut('lumber', pHigh, pLow, chordDepthM, memberThickM, ridgeAxisWorld, seg.overhangM)
+          if (showConnectors && emitted) {
+            const pTieHigh = toWorld(lx, riseM, -halfRun + 0.04)
+            const pTieLow = toWorld(lx, 0.02, halfRun - 0.04)
+            if (isPointAboveHosts(pTieHigh, 0.06) && inFootprint(pTieHigh, 0.25)) {
+              boxes.push({ bucket: 'galv-steel', center: pTieHigh, size: [0.056, 0.14, 0.06], rotY: effYaw })
             }
-            if (!clipped.clippedEnd) {
-              boxes.push({ bucket: 'galv-steel', center: toWorld(lx, 0.02, halfRun - 0.04), size: [0.056, 0.14, 0.06], rotY: effYaw })
+            if (isPointAboveHosts(pTieLow, 0.06) && inFootprint(pTieLow, 0.25)) {
+              boxes.push({ bucket: 'galv-steel', center: pTieLow, size: [0.056, 0.14, 0.06], rotY: effYaw })
             }
           }
         }
@@ -2469,14 +2477,17 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
               const bs = rb.start as Vec2 | undefined
               const be = rb.end as Vec2 | undefined
               if (!Array.isArray(bs) || !Array.isArray(be)) return false
+              const rbPos = Array.isArray(rb.position) ? rb.position : null
+              const rbDx = rbPos && typeof rbPos[0] === 'number' && Number.isFinite(rbPos[0]) ? rbPos[0] : 0
+              const rbDz = rbPos && typeof rbPos[2] === 'number' && Number.isFinite(rbPos[2]) ? rbPos[2] : 0
               const bdx = be[0] - bs[0]
               const bdz = be[1] - bs[1]
               const bLen = Math.hypot(bdx, bdz)
               if (bLen < 0.2) return false
               const dirDot = Math.abs((bdx / bLen) * ridgeAxisWorld[0] + (bdz / bLen) * ridgeAxisWorld[2])
               if (dirDot < 0.85) return false
-              const bmx = (bs[0] + be[0]) / 2
-              const bmz = (bs[1] + be[1]) / 2
+              const bmx = (bs[0] + be[0]) / 2 + rbDx
+              const bmz = (bs[1] + be[1]) / 2 + rbDz
               const ox = bmx - ridgeCenterWorld[0]
               const oz = bmz - ridgeCenterWorld[2]
               const alongDist = Math.abs(ox * ridgeAxisWorld[0] + oz * ridgeAxisWorld[2])
@@ -2711,6 +2722,9 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
         const bs = rb.start as Vec2 | undefined
         const be = rb.end as Vec2 | undefined
         if (!Array.isArray(bs) || !Array.isArray(be)) return false
+        const rbPos = Array.isArray(rb.position) ? rb.position : null
+        const rbDx = rbPos && typeof rbPos[0] === 'number' && Number.isFinite(rbPos[0]) ? rbPos[0] : 0
+        const rbDz = rbPos && typeof rbPos[2] === 'number' && Number.isFinite(rbPos[2]) ? rbPos[2] : 0
         const bdx = be[0] - bs[0]
         const bdz = be[1] - bs[1]
         const bLen = Math.hypot(bdx, bdz)
@@ -2718,8 +2732,8 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
         // Require direction alignment (|dot| >= 0.85) so a main E-W ridge never suppresses a perpendicular N-S cross-gable ridge
         const dirDot = Math.abs((bdx / bLen) * ridgeAxisWorld[0] + (bdz / bLen) * ridgeAxisWorld[2])
         if (dirDot < 0.85) return false
-        const bmx = (bs[0] + be[0]) / 2
-        const bmz = (bs[1] + be[1]) / 2
+        const bmx = (bs[0] + be[0]) / 2 + rbDx
+        const bmz = (bs[1] + be[1]) / 2 + rbDz
         const ox = bmx - ridgeCenterWorld[0]
         const oz = bmz - ridgeCenterWorld[2]
         const alongDist = Math.abs(ox * ridgeAxisWorld[0] + oz * ridgeAxisWorld[2])

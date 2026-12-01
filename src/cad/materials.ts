@@ -32,38 +32,59 @@ export type StructuralMaterialPool = {
   dispose: () => void
 }
 
+type MaterialKey = Exclude<keyof StructuralMaterialPool, 'dispose'>
+
+const MATERIAL_SPECS: Readonly<
+  Record<MaterialKey, ConstructorParameters<typeof MeshStandardMaterial>[0]>
+> = {
+  lumberSpf: { color: 0xdcb98a, roughness: 0.82, metalness: 0.02 },
+  lumberDfl: { color: 0xc68b59, roughness: 0.78, metalness: 0.02 },
+  lumberPt: { color: 0x6b7c54, roughness: 0.84, metalness: 0.02 },
+  lvlVeneer: { color: 0xc99652, roughness: 0.72, metalness: 0.03 },
+  glulamTimber: { color: 0xb87634, roughness: 0.62, metalness: 0.04 },
+  pslStrand: { color: 0x8e5c34, roughness: 0.76, metalness: 0.03 },
+  osbWeb: { color: 0xc7a368, roughness: 0.88, metalness: 0.01 },
+  steelRedOxide: { color: 0x7c2d23, roughness: 0.56, metalness: 0.42 },
+  steelMillDark: { color: 0x334155, roughness: 0.50, metalness: 0.78 },
+  galvanizedSteel: { color: 0xb8c4d0, roughness: 0.32, metalness: 0.86 },
+  steelFastener: { color: 0x475569, roughness: 0.28, metalness: 0.90 },
+  concrete: { color: 0x9ca3af, roughness: 0.92, metalness: 0.02 },
+  firestopMineralWool: { color: 0x787452, roughness: 0.96, metalness: 0.0 },
+  firestopIntumescentRed: { color: 0xb91c1c, roughness: 0.46, metalness: 0.10 },
+  gypsumBoard: { color: 0xe5e7eb, roughness: 0.90, metalness: 0.0 },
+  seamDark: { color: 0x3b2a1d, roughness: 0.88, metalness: 0.04 },
+  galvanizedAccent: { color: 0x64748b, roughness: 0.44, metalness: 0.76 },
+}
+
 export function createStructuralMaterialPool(): StructuralMaterialPool {
-  const created: MeshStandardMaterial[] = []
-  const make = (params: ConstructorParameters<typeof MeshStandardMaterial>[0]) => {
-    const mat = new MeshStandardMaterial(params)
-    created.push(mat)
+  const created = new Map<MaterialKey, MeshStandardMaterial>()
+  const getOrCreate = (key: MaterialKey): MeshStandardMaterial => {
+    let mat = created.get(key)
+    if (!mat) {
+      mat = new MeshStandardMaterial(MATERIAL_SPECS[key])
+      created.set(key, mat)
+    }
     return mat
   }
 
-  return {
-    lumberSpf: make({ color: 0xdcb98a, roughness: 0.82, metalness: 0.02 }),
-    lumberDfl: make({ color: 0xc68b59, roughness: 0.78, metalness: 0.02 }),
-    lumberPt: make({ color: 0x6b7c54, roughness: 0.84, metalness: 0.02 }),
-    lvlVeneer: make({ color: 0xc99652, roughness: 0.72, metalness: 0.03 }),
-    glulamTimber: make({ color: 0xb87634, roughness: 0.62, metalness: 0.04 }),
-    pslStrand: make({ color: 0x8e5c34, roughness: 0.76, metalness: 0.03 }),
-    osbWeb: make({ color: 0xc7a368, roughness: 0.88, metalness: 0.01 }),
-    steelRedOxide: make({ color: 0x7c2d23, roughness: 0.56, metalness: 0.42 }),
-    steelMillDark: make({ color: 0x334155, roughness: 0.50, metalness: 0.78 }),
-    galvanizedSteel: make({ color: 0xb8c4d0, roughness: 0.32, metalness: 0.86 }),
-    steelFastener: make({ color: 0x475569, roughness: 0.28, metalness: 0.90 }),
-    concrete: make({ color: 0x9ca3af, roughness: 0.92, metalness: 0.02 }),
-    firestopMineralWool: make({ color: 0x787452, roughness: 0.96, metalness: 0.0 }),
-    firestopIntumescentRed: make({ color: 0xb91c1c, roughness: 0.46, metalness: 0.10 }),
-    gypsumBoard: make({ color: 0xe5e7eb, roughness: 0.90, metalness: 0.0 }),
-    seamDark: make({ color: 0x3b2a1d, roughness: 0.88, metalness: 0.04 }),
-    galvanizedAccent: make({ color: 0x64748b, roughness: 0.44, metalness: 0.76 }),
+  const pool = {
     dispose: () => {
-      for (const mat of created) {
+      for (const mat of created.values()) {
         mat.dispose()
       }
+      created.clear()
     },
+  } as StructuralMaterialPool
+
+  for (const key of Object.keys(MATERIAL_SPECS) as MaterialKey[]) {
+    Object.defineProperty(pool, key, {
+      enumerable: true,
+      configurable: true,
+      get: () => getOrCreate(key),
+    })
   }
+
+  return pool
 }
 
 export function lumberMaterialForSpecies(

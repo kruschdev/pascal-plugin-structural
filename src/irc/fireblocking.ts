@@ -12,6 +12,7 @@
  * - R302.12.1:  Combustible attic / concealed roof draftstopping (compartments <= 3,000 sq ft)
  */
 
+import { pointInPolygon2D } from '@kruschdev/pascal-mep-kernel'
 import { extractWallOpenings, resolveWallHeightM } from './openings'
 import {
   FIRESTOP_RULES,
@@ -87,15 +88,52 @@ function polygonBounds(poly: ReadonlyArray<Vec2>): { minX: number; maxX: number;
 }
 
 const OUTDOOR_DRAFTSTOP_SLAB_RE =
-  /\b(pool|swimming|piscine|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving|turf|grass|landscape|ground|canopy|awning|overhang|trellis|pergola)\b/i
+  /\b(pool|swimming|piscine|water|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving|turf|grass|landscape|ground|canopy|awning|overhang|trellis|pergola)\b/i
 
-function isOutdoorLandscapeSlab(slab: SceneNodeLike, levelId: string | null, baseWallElev: number, avgWallH: number): boolean {
-  const name = typeof slab.name === 'string' ? slab.name : ''
-  if (name && OUTDOOR_DRAFTSTOP_SLAB_RE.test(name)) return true
+function outdoorNodeLabel(node: SceneNodeLike): string {
+  return `${String(node.name ?? '')} ${String(node.category ?? '')} ${String(node.roomCategory ?? '')} ${String(node.role ?? '')} ${String(node.material ?? '')}`
+}
+
+function isOutdoorLandscapeSlab(
+  slab: SceneNodeLike,
+  levelId: string | null,
+  baseWallElev: number,
+  avgWallH: number,
+  outdoorZonePolys: ReadonlyArray<ReadonlyArray<Vec2>>,
+): boolean {
+  if (OUTDOOR_DRAFTSTOP_SLAB_RE.test(outdoorNodeLabel(slab))) return true
   const thickness = typeof slab.thickness === 'number' ? slab.thickness : undefined
   if (thickness !== undefined && Number.isFinite(thickness) && thickness < 0.08) return true
   const slabElev = typeof slab.elevation === 'number' && Number.isFinite(slab.elevation) ? slab.elevation : 0
   if (levelId !== null && avgWallH > 1.2 && slabElev >= baseWallElev + Math.max(1.2, avgWallH - 0.35)) return true
+  if (outdoorZonePolys.length > 0 && Array.isArray(slab.polygon) && slab.polygon.length >= 3) {
+    const poly = slab.polygon
+    const b = polygonBounds(poly)
+    let cx = 0
+    let cz = 0
+    for (const [x, z] of poly) {
+      cx += x
+      cz += z
+    }
+    cx /= poly.length
+    cz /= poly.length
+    const samples: Vec2[] = []
+    if (pointInPolygon2D(cx, cz, poly, 0)) samples.push([cx, cz])
+    const gridN = 5
+    for (let ix = 0; ix < gridN; ix++) {
+      const sx = b.minX + ((b.maxX - b.minX) * (ix + 0.5)) / gridN
+      for (let iz = 0; iz < gridN; iz++) {
+        const sz = b.minZ + ((b.maxZ - b.minZ) * (iz + 0.5)) / gridN
+        if (pointInPolygon2D(sx, sz, poly, 0)) samples.push([sx, sz])
+      }
+    }
+    if (samples.length === 0) samples.push([cx, cz])
+    let outdoorHits = 0
+    for (const [sx, sz] of samples) {
+      if (outdoorZonePolys.some((zp) => pointInPolygon2D(sx, sz, zp, 0.02))) outdoorHits += 1
+    }
+    if (outdoorHits / samples.length >= 0.5) return true
+  }
   return false
 }
 
@@ -124,9 +162,22 @@ export function deriveRequiredFirestops(params: {
   }
   if (!Number.isFinite(baseWallElev)) baseWallElev = 0
   const avgWallH = walls.length > 0 ? wallHSum / walls.length : 0
-  const interiorSlabs = slabs.filter((s) => !isOutdoorLandscapeSlab(s, levelId, baseWallElev, avgWallH))
   const stairs = all.filter((n) => n.type === 'stair' || n.type === 'stairs')
   const zones = all.filter((n) => n.type === 'zone' || n.type === 'room')
+  const outdoorZonePolys: Array<ReadonlyArray<Vec2>> = []
+  for (const z of zones) {
+    if (
+      z.visible !== false &&
+      Array.isArray(z.polygon) &&
+      z.polygon.length >= 3 &&
+      OUTDOOR_DRAFTSTOP_SLAB_RE.test(outdoorNodeLabel(z))
+    ) {
+      outdoorZonePolys.push(z.polygon)
+    }
+  }
+  const interiorSlabs = slabs.filter((s) =>
+    !isOutdoorLandscapeSlab(s, levelId, baseWallElev, avgWallH, outdoorZonePolys),
+  )
 
   // 1. IRC R302.11(2): Tall walls (> 10 ft = 3.048 m) require horizontal fire blocking every <= 10 ft
   const TEN_FT_M = 10 * 12 * INCHES_TO_METERS
@@ -267,15 +318,59 @@ export function deriveRequiredFirestops(params: {
   }
 
   // 3. IRC R302.11(3): Stair stringers (top & bottom of every stair run, honoring stair.rotation)
+  const posFinite = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined
   for (const stair of stairs) {
+    const childSegments = new Map<string, SceneNodeLike>()
+    if (Array.isArray(stair.children)) {
+      for (const cid of stair.children) {
+        if (typeof cid === 'string') {
+          const cn = nodes[cid]
+          if (cn?.type === 'stair-segment') childSegments.set(cn.id, cn)
+        }
+      }
+    }
+    for (const n of Object.values(nodes)) {
+      if (n.type === 'stair-segment' && n.parentId === stair.id) {
+        childSegments.set(n.id, n)
+      }
+    }
+    let segRunSum = 0
+    let segRiseSum = 0
+    let hasSegRun = false
+    let hasSegRise = false
+    let firstSegWidth: number | undefined
+    for (const seg of childSegments.values()) {
+      const sl = posFinite(seg.length)
+      if (sl !== undefined) {
+        segRunSum += sl
+        hasSegRun = true
+      }
+      const sh = posFinite(seg.height)
+      if (sh !== undefined) {
+        segRiseSum += sh
+        hasSegRise = true
+      }
+      if (firstSegWidth === undefined) {
+        firstSegWidth = posFinite(seg.width)
+      }
+    }
     const pos = stair.position ?? [0, 0, 0]
-    const w = typeof stair.width === 'number' ? stair.width : 1.05
-    const run = typeof stair.depth === 'number' ? stair.depth : 3.2
-    const rise = typeof stair.height === 'number' ? stair.height : 2.74
+    const w = posFinite(stair.width) ?? firstSegWidth ?? 1.05
+    const run =
+      (hasSegRun ? segRunSum : undefined) ??
+      posFinite(stair.length) ??
+      posFinite(stair.depth) ??
+      3.2
+    const rise =
+      posFinite(stair.totalRise) ??
+      posFinite(stair.height) ??
+      (hasSegRise ? segRiseSum : undefined) ??
+      (levelCeilingY - levelBaseY)
     const yaw =
-      typeof stair.rotation === 'number'
+      typeof stair.rotation === 'number' && Number.isFinite(stair.rotation)
         ? stair.rotation
-        : Array.isArray(stair.rotation) && typeof stair.rotation[1] === 'number'
+        : Array.isArray(stair.rotation) && typeof stair.rotation[1] === 'number' && Number.isFinite(stair.rotation[1])
           ? stair.rotation[1]
           : 0
     const cosY = Math.cos(yaw)

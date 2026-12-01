@@ -11,7 +11,36 @@ import { fileURLToPath } from 'node:url'
 
 const rootDir = fileURLToPath(new URL('..', import.meta.url))
 const cadDir = path.join(rootDir, 'assets', 'cad')
+const threeDir = path.join(rootDir, 'node_modules', 'three')
 const outImg = path.join(rootDir, 'assets', 'demo-structural-cutaways.png')
+
+const REQUIRED_CUTAWAY_GLBS = [
+  'assembly-wall-framing',
+  'assembly-floor-system',
+  'assembly-roof-system',
+  'assembly-braced-wall-line',
+] as const
+
+for (const cutawayId of REQUIRED_CUTAWAY_GLBS) {
+  const glbPath = path.join(cadDir, `${cutawayId}.glb`)
+  if (!fs.existsSync(glbPath) || fs.statSync(glbPath).size === 0) {
+    console.error(`Missing or empty cutaway GLB: ${glbPath}. Run \`bun run export:cad\` first.`)
+    process.exit(1)
+  }
+}
+
+function resolveContainedPath(baseDir: string, rawRel: string): string | null {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawRel)
+  } catch {
+    return null
+  }
+  const base = path.resolve(baseDir)
+  const full = path.resolve(base, decoded.replace(/^[/\\]+/, ''))
+  if (full !== base && !full.startsWith(base + path.sep)) return null
+  return full
+}
 
 const html = `<!doctype html>
 <html>
@@ -134,7 +163,13 @@ const html = `<!doctype html>
       rim.position.set(-1.5, 2.0, -3.0);
       scene.add(rim);
 
-      const gltf = await loader.loadAsync('/cad/' + s.id + '.glb');
+      let gltf;
+      try {
+        gltf = await loader.loadAsync('/cad/' + s.id + '.glb');
+      } catch (err) {
+        await fetch('/glb-error', { method: 'POST', body: s.id + ': ' + String(err) });
+        throw err;
+      }
       scene.add(gltf.scene);
 
       const box = new THREE.Box3().setFromObject(gltf.scene);
@@ -158,27 +193,41 @@ const html = `<!doctype html>
       grid.appendChild(card);
     }
     document.title = 'DONE';
+    await fetch('/done');
   </script>
 </body>
 </html>`
 
+let cutawayDone = false
+let cutawayGlbError = ''
+
 const server = Bun.serve({
   port: 0,
   hostname: '127.0.0.1',
-  fetch(req) {
+  async fetch(req) {
     const url = new URL(req.url)
     if (url.pathname === '/') {
       return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
     }
     if (url.pathname.startsWith('/three/')) {
-      const full = path.join(rootDir, 'node_modules', 'three', url.pathname.slice('/three/'.length))
-      if (fs.existsSync(full)) {
+      const full = resolveContainedPath(threeDir, url.pathname.slice('/three/'.length))
+      if (full && fs.existsSync(full) && fs.statSync(full).isFile()) {
         return new Response(Bun.file(full), { headers: { 'content-type': 'application/javascript; charset=utf-8' } })
       }
     }
     if (url.pathname.startsWith('/cad/')) {
-      const full = path.join(cadDir, url.pathname.slice('/cad/'.length))
-      if (fs.existsSync(full)) return new Response(Bun.file(full))
+      const full = resolveContainedPath(cadDir, url.pathname.slice('/cad/'.length))
+      if (full && fs.existsSync(full) && fs.statSync(full).isFile()) {
+        return new Response(Bun.file(full))
+      }
+    }
+    if (url.pathname === '/glb-error' && req.method === 'POST') {
+      cutawayGlbError = await req.text()
+      return new Response('ok')
+    }
+    if (url.pathname === '/done') {
+      cutawayDone = true
+      return new Response('ok')
     }
     return new Response('Not found', { status: 404 })
   },
@@ -223,8 +272,8 @@ try {
   server.stop(true)
 }
 
-if (code !== 0 || !fs.existsSync(outImg)) {
-  console.error('Structural cutaway render failed:', stderr)
+if (code !== 0 || !fs.existsSync(outImg) || cutawayGlbError || !cutawayDone) {
+  console.error('Structural cutaway render failed:', cutawayGlbError || stderr)
   process.exit(1)
 }
 console.log(`Rendered structural 3D cutaways showcase (${Math.round(fs.statSync(outImg).size / 1024)} KB) at ${outImg}`)

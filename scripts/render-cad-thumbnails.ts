@@ -11,8 +11,22 @@ import { fileURLToPath } from 'node:url'
 
 const rootDir = fileURLToPath(new URL('..', import.meta.url))
 const cadDir = path.join(rootDir, 'assets', 'cad')
+const threeDir = path.join(rootDir, 'node_modules', 'three')
 const thumbsDir = path.join(cadDir, 'thumbs')
 fs.mkdirSync(thumbsDir, { recursive: true })
+
+function resolveContainedPath(baseDir: string, rawRel: string): string | null {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawRel)
+  } catch {
+    return null
+  }
+  const base = path.resolve(baseDir)
+  const full = path.resolve(base, decoded.replace(/^[/\\]+/, ''))
+  if (full !== base && !full.startsWith(base + path.sep)) return null
+  return full
+}
 
 const catalogPath = path.join(cadDir, 'catalog.json')
 if (!fs.existsSync(catalogPath)) {
@@ -29,6 +43,14 @@ const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as {
     dimensionsMm: [number, number, number]
     glbBytes: number
   }>
+}
+
+for (const item of catalog.items) {
+  const glbPath = resolveContainedPath(cadDir, `${item.id}.glb`)
+  if (!glbPath || !fs.existsSync(glbPath) || fs.statSync(glbPath).size === 0) {
+    console.error(`Missing or invalid CAD GLB for "${item.id}". Run \`bun run export:cad\` first.`)
+    process.exit(1)
+  }
 }
 
 // 6 columns x 11 rows cleanly fits 62 models in a tall studio contact sheet
@@ -130,7 +152,13 @@ const html = `<!doctype html>
       rim.position.set(0.5, -1.2, -3.0);
       scene.add(rim);
 
-      const gltf = await loader.loadAsync('/cad/' + item.id + '.glb');
+      let gltf;
+      try {
+        gltf = await loader.loadAsync('/cad/' + item.id + '.glb');
+      } catch (err) {
+        await fetch('/glb-error', { method: 'POST', body: item.id + ': ' + String(err) });
+        throw err;
+      }
       const root = gltf.scene;
       scene.add(root);
 
@@ -202,6 +230,7 @@ const html = `<!doctype html>
 
 let resolveDone: () => void = () => {}
 let doneReceived = false
+let glbErrorMsg = ''
 const donePromise = new Promise<void>((r) => {
   resolveDone = r
 })
@@ -217,8 +246,8 @@ const server = Bun.serve({
     }
     if (url.pathname.startsWith('/three/')) {
       const rel = url.pathname.slice('/three/'.length)
-      const full = path.join(rootDir, 'node_modules', 'three', rel)
-      if (fs.existsSync(full)) {
+      const full = resolveContainedPath(threeDir, rel)
+      if (full && fs.existsSync(full) && fs.statSync(full).isFile()) {
         return new Response(Bun.file(full), {
           headers: { 'content-type': 'application/javascript; charset=utf-8' },
         })
@@ -226,16 +255,22 @@ const server = Bun.serve({
     }
     if (url.pathname.startsWith('/cad/')) {
       const rel = url.pathname.slice('/cad/'.length)
-      const full = path.join(cadDir, rel)
-      if (fs.existsSync(full)) {
+      const full = resolveContainedPath(cadDir, rel)
+      if (full && fs.existsSync(full) && fs.statSync(full).isFile()) {
         return new Response(Bun.file(full))
       }
     }
+    if (url.pathname === '/glb-error' && req.method === 'POST') {
+      glbErrorMsg = await req.text()
+      return new Response('ok')
+    }
     if (url.pathname.startsWith('/save-thumb/') && req.method === 'POST') {
       const id = url.pathname.slice('/save-thumb/'.length).replace(/[^a-z0-9.-]/gi, '')
+      const thumbPath = id ? resolveContainedPath(thumbsDir, `${id}.png`) : null
+      if (!thumbPath) return new Response('Bad request', { status: 400 })
       const dataUrl = await req.text()
       const b64 = dataUrl.replace(/^data:image\/png;base64,/, '')
-      fs.writeFileSync(path.join(thumbsDir, `${id}.png`), Buffer.from(b64, 'base64'))
+      fs.writeFileSync(thumbPath, Buffer.from(b64, 'base64'))
       savedCount += 1
       return new Response('ok')
     }
@@ -289,8 +324,8 @@ try {
   server.stop(true)
 }
 
-if (exitCode !== 0 || !fs.existsSync(outSheet)) {
-  console.error('Chrome render failed:', stderrText)
+if (exitCode !== 0 || !fs.existsSync(outSheet) || glbErrorMsg) {
+  console.error('Chrome render failed:', glbErrorMsg || stderrText)
   process.exit(1)
 }
 

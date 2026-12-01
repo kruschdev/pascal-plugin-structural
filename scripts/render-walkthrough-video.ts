@@ -70,7 +70,6 @@ if (!targetUrl) {
 const defaultPuppeteerCandidates = [
   process.env.PUPPETEER_MODULE,
   'puppeteer',
-  '/home/krusch/homelab/lib/node_modules/puppeteer/lib/puppeteer/puppeteer.js',
 ].filter((x): x is string => Boolean(x))
 
 let puppeteer: PuppeteerLike | null = null

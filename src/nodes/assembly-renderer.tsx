@@ -79,6 +79,8 @@ export function computeSkeletonFingerprint(
       }
     } else if (
       t === 'slab' ||
+      t === 'zone' ||
+      t === 'room' ||
       t === 'door' ||
       t === 'window' ||
       (t === 'structural:beam' && (n.role === 'header' || n.role === 'ridge-beam')) ||
@@ -133,6 +135,9 @@ export function computeSkeletonFingerprint(
         n.openingId,
         n.elevationY,
         n.children,
+        n.category,
+        n.roomCategory,
+        n.material,
         asset?.category,
         asset?.dimensions,
         asset?.offset,
@@ -167,21 +172,19 @@ function disposeSkeletonGroup(group: Group): void {
 
 export function StructuralAssemblyRenderer({ node }: { node: StructuralAssemblyNode }) {
   const assembly = node as unknown as SceneNodeLike
-  const fingerprint = useScene((s) =>
-    computeSkeletonFingerprint(
-      assembly,
-      s.nodes as unknown as Readonly<Record<string, SceneNodeLike>>,
-    ),
-  )
+  const fingerprint = useScene((s) => {
+    const sceneNodes = s.nodes as unknown as Readonly<Record<string, SceneNodeLike>>
+    return computeSkeletonFingerprint(sceneNodes[node.id] ?? assembly, sceneNodes)
+  })
 
   const group = useMemo(() => {
     if (!node.visible || fingerprint === 'hidden') return null
     const latestNodes = useScene.getState().nodes as unknown as Readonly<Record<string, SceneNodeLike>>
     return buildBuildingSkeletonGroup({
-      assembly,
+      assembly: latestNodes[node.id] ?? assembly,
       nodes: latestNodes,
     })
-  }, [node.visible, fingerprint])
+  }, [node.id, node.visible, fingerprint])
 
   useEffect(() => {
     return () => {

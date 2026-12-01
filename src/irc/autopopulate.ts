@@ -43,7 +43,6 @@ import {
   type StructuralDesignParams,
   type StudSize,
   type StudSpacingIn,
-  TJI_IJOIST_CATALOG,
   type Vec2,
   type Vec3,
   type WallOverrideRule,
@@ -532,11 +531,17 @@ export function autopopulateStructuralScene(
   })()
 
   const maxAllowedFloorSpanFt =
-    floorSystem === 'tji-ijoist'
-      ? Math.max(...TJI_IJOIST_CATALOG.map((t) => t.maxSpanFt[studSpacingIn]))
-      : floorSystem === 'open-web-truss'
-        ? 26
-        : 0
+    floorSystem === 'slab-on-grade'
+      ? 0
+      : sizeFloorSystem({
+          clearSpanFt: 1000,
+          crossLengthFt: 16,
+          system: floorSystem,
+          species: design.species,
+          spacingIn: studSpacingIn,
+          liveLoadPsf: design.floorLiveLoadPsf,
+          deadLoadPsf: design.floorDeadLoadPsf,
+        }).maxAllowableSpanFt
 
   let girderSeq = 0
   for (const cluster of footprintClusters) {
@@ -606,13 +611,15 @@ export function autopopulateStructuralScene(
           })
           .sort((a, b) => b.weightedLen - a.weightedLen)
         if (snapCandidates[0]) {
-          girderCoord = Number(snapCandidates[0].coord.toFixed(4))
+          const candidateCoord = Number(snapCandidates[0].coord.toFixed(4))
           const maxSideFt = Math.max(
-            (girderCoord - spanMin) * METERS_TO_FEET,
-            (spanMax - girderCoord) * METERS_TO_FEET,
+            (candidateCoord - spanMin) * METERS_TO_FEET,
+            (spanMax - candidateCoord) * METERS_TO_FEET,
           )
           // Re-size joists/hangers/assembly depth whenever asymmetric wall-snapping exceeds initial symmetric joist rating
-          if (maxSideFt > cFloorSizing.maxAllowableSpanFt) {
+          if (maxSideFt <= cFloorSizing.maxAllowableSpanFt) {
+            girderCoord = candidateCoord
+          } else {
             const snappedSizing = sizeFloorSystem({
               clearSpanFt: maxSideFt,
               crossLengthFt: cLongFt,
@@ -623,6 +630,7 @@ export function autopopulateStructuralScene(
               deadLoadPsf: design.floorDeadLoadPsf,
             })
             if (snappedSizing.girderLinesNeeded === 0) {
+              girderCoord = candidateCoord
               activeJoistHangerSku = snappedSizing.joistHangerSku
               const curDepth = typeof assemblyNode.joistDepthIn === 'number' ? assemblyNode.joistDepthIn : 0
               if (snappedSizing.depthIn >= curDepth) {

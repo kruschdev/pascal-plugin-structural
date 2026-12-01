@@ -146,8 +146,13 @@ export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
 
       {/* structural:beam telemetry */}
       {raw.type === 'structural:beam' && (() => {
-        const start = (raw.start as Vec2 | undefined) ?? [0, 0]
-        const end = (raw.end as Vec2 | undefined) ?? [1, 0]
+        const posOff = Array.isArray(raw.position) && raw.position.length >= 3 ? raw.position : null
+        const dxOff = posOff && typeof posOff[0] === 'number' && Number.isFinite(posOff[0]) ? posOff[0] : 0
+        const dzOff = posOff && typeof posOff[2] === 'number' && Number.isFinite(posOff[2]) ? posOff[2] : 0
+        const rawStart = (raw.start as Vec2 | undefined) ?? [0, 0]
+        const rawEnd = (raw.end as Vec2 | undefined) ?? [1, 0]
+        const start: Vec2 = [rawStart[0] + dxOff, rawStart[1] + dzOff]
+        const end: Vec2 = [rawEnd[0] + dxOff, rawEnd[1] + dzOff]
         const rawSpanM = Math.hypot(end[0] - start[0], end[1] - start[1])
         const spanFt = Number.isFinite(rawSpanM) ? Math.max(1, rawSpanM * METERS_TO_FEET) : 1
         const family = (raw.beamType as BeamMaterialFamily | undefined) ?? 'lvl'
@@ -174,6 +179,10 @@ export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
           plyCount: typeof raw.plyCount === 'number' && Number.isFinite(raw.plyCount) ? raw.plyCount : undefined,
         })
 
+        const explicitStoriesSupported =
+          raw.storiesSupported === 0 || raw.storiesSupported === 1 || raw.storiesSupported === 2
+            ? raw.storiesSupported
+            : undefined
         const check = checkBeamEntry(entry, {
           spanFt,
           tributaryWidthFt: tribFt,
@@ -194,11 +203,15 @@ export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
             typeof raw.snowLoadPsf === 'number' && Number.isFinite(raw.snowLoadPsf) && raw.snowLoadPsf >= 0
               ? raw.snowLoadPsf
               : design.groundSnowPsf,
+          pointLoadLbs:
+            typeof raw.pointLoadLbs === 'number' && Number.isFinite(raw.pointLoadLbs) && raw.pointLoadLbs >= 0
+              ? raw.pointLoadLbs
+              : undefined,
           species:
             typeof raw.species === 'string'
               ? (raw.species as StructuralDesignParams['species'])
               : design.species,
-          storiesSupported: isRoofRole ? 0 : design.storiesAbove,
+          storiesSupported: explicitStoriesSupported ?? (isRoofRole ? 0 : design.storiesAbove),
         })
 
         const actualJacks =
@@ -330,9 +343,13 @@ export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
         const end = (raw.end as Vec2 | undefined) ?? [1, 0]
         const rawLenM = Math.hypot(end[0] - start[0], end[1] - start[1])
         const lenFt = Number(((Number.isFinite(rawLenM) ? rawLenM : 0) * METERS_TO_FEET).toFixed(1))
-        const elevFt = Number(
-          ((typeof raw.elevationY === 'number' && Number.isFinite(raw.elevationY) ? raw.elevationY : 0) * METERS_TO_FEET).toFixed(1),
-        )
+        const pos = Array.isArray(raw.position) ? raw.position : null
+        const dy = pos && typeof pos[1] === 'number' && Number.isFinite(pos[1]) ? pos[1] : 0
+        const elevM =
+          (typeof raw.elevationY === 'number' && Number.isFinite(raw.elevationY) ? raw.elevationY : 0) + dy
+        const elevFt = Number((elevM * METERS_TO_FEET).toFixed(1))
+        const rawQty = Number(raw.quantity ?? 1)
+        const qty = Number.isFinite(rawQty) && rawQty >= 1 ? Math.round(rawQty) : 1
 
         return (
           <>
@@ -344,6 +361,7 @@ export default function StructuralInspectorCard({ node }: { node?: AnyNode }) {
               warn={!approved}
             />
             <Row label="Length / Elev AFF" value={`${lenFt} ft @ ${elevFt} ft`} />
+            <Row label="Quantity" value={String(qty)} />
             {typeof raw.compartmentAreaSqFt === 'number' && (
               <Row label="Compartment Area" value={`${raw.compartmentAreaSqFt} sq ft`} />
             )}

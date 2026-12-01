@@ -43,6 +43,7 @@ export const BeamMaterialFamilyEnum = z.enum([
 export const StructuralBeamNode = BaseNode.extend({
   id: objectId('strbm'),
   type: nodeType('structural:beam'),
+  position: z.tuple([z.number(), z.number(), z.number()]).optional(),
   start: z.tuple([z.number(), z.number()]).default([0, 0]),
   end: z.tuple([z.number(), z.number()]).default([3.6576, 0]),
   elevationY: z.number().default(2.4),
@@ -50,7 +51,7 @@ export const StructuralBeamNode = BaseNode.extend({
   beamType: BeamMaterialFamilyEnum.default('lvl'),
   designation: z.string().default('(2) 1-3/4"x11-7/8" 2.0E LVL'),
   plyCount: z.number().int().min(1).max(4).default(2),
-  widthIn: z.number().min(1.5).max(12).default(3.5),
+  widthIn: z.number().min(1.5).max(16).default(3.5),
   depthIn: z.number().min(3.5).max(28).default(11.875),
   species: z.enum(['df-l-2', 'spf-2', 'syp-2', 'hem-fir-2']).default('df-l-2'),
   mountStyle: z.enum(['flush', 'dropped']).default('flush'),
@@ -58,9 +59,11 @@ export const StructuralBeamNode = BaseNode.extend({
   liveLoadPsf: z.number().min(10).max(150).default(40),
   deadLoadPsf: z.number().min(5).max(50).default(10),
   snowLoadPsf: z.number().min(0).max(200).default(30),
-  bearingLengthIn: z.number().min(1.5).max(12).default(3.0),
+  pointLoadLbs: z.number().min(0).max(250000).optional(),
+  storiesSupported: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional(),
+  bearingLengthIn: z.number().min(1.5).max(36).default(3.0),
   jackStudsEachEnd: z.number().int().min(1).max(4).default(2),
-  endReactionLbs: z.number().min(0).max(100000).default(2400),
+  endReactionLbs: z.number().min(0).max(250000).default(2400),
   hostWallId: z.string().optional(),
   openingId: z.string().optional(),
 })
@@ -68,10 +71,21 @@ export const StructuralBeamNode = BaseNode.extend({
 export type StructuralBeamNode = z.infer<typeof StructuralBeamNode>
 
 export function getStructuralBeamPorts(node: StructuralBeamNode): NodePort[] {
-  const [sx, sz] = node.start
-  const [ex, ez] = node.end
+  const pos = Array.isArray(node.position) ? node.position : [0, 0, 0]
+  const dx = typeof pos[0] === 'number' && Number.isFinite(pos[0]) ? pos[0] : 0
+  const dy = typeof pos[1] === 'number' && Number.isFinite(pos[1]) ? pos[1] : 0
+  const dz = typeof pos[2] === 'number' && Number.isFinite(pos[2]) ? pos[2] : 0
+  const rawSx = Number.isFinite(node.start[0]) ? node.start[0] : 0
+  const rawSz = Number.isFinite(node.start[1]) ? node.start[1] : 0
+  const rawEx = Number.isFinite(node.end[0]) ? node.end[0] : rawSx + 1
+  const rawEz = Number.isFinite(node.end[1]) ? node.end[1] : rawSz
+  const sx = rawSx + dx
+  const sz = rawSz + dz
+  const ex = rawEx + dx
+  const ez = rawEz + dz
   const depthM = node.depthIn * INCHES_TO_METERS
-  const soffitY = node.elevationY - depthM / 2
+  const elevY = (Number.isFinite(node.elevationY) ? node.elevationY : 2.4) + dy
+  const soffitY = elevY - depthM / 2
   const wM = node.widthIn * INCHES_TO_METERS
   return [
     { id: 'bearing-start', position: [sx, soffitY, sz], direction: [0, -1, 0], diameter: wM, system: 'structural' },
@@ -118,8 +132,17 @@ export function buildStructuralBeamFloorplan(
   node: StructuralBeamNode,
   _ctx: GeometryContext,
 ): FloorplanGeometry {
-  const [sx, sz] = node.start
-  const [ex, ez] = node.end
+  const pos = Array.isArray(node.position) ? node.position : [0, 0, 0]
+  const dx = typeof pos[0] === 'number' && Number.isFinite(pos[0]) ? pos[0] : 0
+  const dz = typeof pos[2] === 'number' && Number.isFinite(pos[2]) ? pos[2] : 0
+  const rawSx = Number.isFinite(node.start[0]) ? node.start[0] : 0
+  const rawSz = Number.isFinite(node.start[1]) ? node.start[1] : 0
+  const rawEx = Number.isFinite(node.end[0]) ? node.end[0] : rawSx + 1
+  const rawEz = Number.isFinite(node.end[1]) ? node.end[1] : rawSz
+  const sx = rawSx + dx
+  const sz = rawSz + dz
+  const ex = rawEx + dx
+  const ez = rawEz + dz
   const stroke =
     node.beamType === 'steel-w' || node.beamType === 'flitch'
       ? '#dc2626'

@@ -68,6 +68,11 @@ function escapeMd(text: string): string {
   return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
 }
 
+function csvCell(text: string): string {
+  const safe = /^(?:[\t\r\n]|\s*[=+\-@])/.test(text) ? `'${text}` : text
+  return `"${safe.replace(/"/g, '""')}"`
+}
+
 const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key)
 
 function resolveSpecies(raw: unknown): LumberSpecies {
@@ -276,7 +281,9 @@ export function generateStructuralBom(
   // 4. Simpson-Class Connectors & Hardware (grouped by exact SKU, NaN-safe)
   const conTotals = new Map<string, number>()
   for (const c of connectors) {
-    const sku = typeof c.sku === 'string' && c.sku.trim() ? c.sku.trim() : 'H2.5A'
+    const rawSku = typeof c.sku === 'string' && c.sku.trim() ? c.sku.trim() : 'H2.5A'
+    const cat = getConnectorBySku(rawSku)
+    const sku = cat?.sku ?? rawSku
     const qty = Math.max(1, Math.round(safePosNum(c.quantity, 1)))
     conTotals.set(sku, (conTotals.get(sku) ?? 0) + qty)
   }
@@ -358,7 +365,7 @@ export function generateStructuralBom(
     'Category,SKU,Description,Quantity,Unit,UnitCostUSD,ExtendedCostUSD,CodeRef',
     ...items.map(
       (i) =>
-        `"${i.category}","${i.sku}","${i.description.replace(/"/g, '""')}",${i.quantity},${i.unit},${i.unitCostUsd.toFixed(2)},${i.extendedCostUsd.toFixed(2)},"${i.codeRef ?? ''}"`,
+        `${csvCell(i.category)},${csvCell(i.sku)},${csvCell(i.description)},${i.quantity},${i.unit},${i.unitCostUsd.toFixed(2)},${i.extendedCostUsd.toFixed(2)},${csvCell(i.codeRef ?? '')}`,
     ),
     `"TOTAL","","",0,"",0.00,${totalMaterialCostUsd.toFixed(2)},""`,
   ]

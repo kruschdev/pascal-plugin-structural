@@ -19,7 +19,9 @@ import { selectHoldDownSku } from './sizing'
 import {
   DEFAULT_DESIGN_PARAMS,
   METERS_TO_FEET,
+  SPECIES_PROPERTIES,
   type SceneNodeLike,
+  type SeismicCategory,
   type StructuralDesignParams,
   type Vec2,
   belongsToLevel,
@@ -29,6 +31,7 @@ import {
   resolveHoldDownUpliftLbs,
   resolveNodeLevelId,
   sameLevelOrUnscoped,
+  sortAssembliesByLevel,
 } from './tables'
 
 export type BracedWallLineReport = {
@@ -163,25 +166,58 @@ export function evaluateBracedWallLines(params: {
   design?: Partial<StructuralDesignParams>
   levelId?: string | null
 }): BracedWallLineReport[] {
-  const design = { ...DEFAULT_DESIGN_PARAMS, ...params.design }
+  const assemblies = sortAssembliesByLevel(
+    params.nodes,
+    Object.values(params.nodes).filter((n) => n.type === 'structural:assembly'),
+  )
+  const firstDesign = (assemblies[0]?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+  const rawFirstSpecies = assemblies[0]?.species
+  const firstSpecies =
+    typeof rawFirstSpecies === 'string' && Object.prototype.hasOwnProperty.call(SPECIES_PROPERTIES, rawFirstSpecies)
+      ? (rawFirstSpecies as StructuralDesignParams['species'])
+      : undefined
+  const baseDesign: StructuralDesignParams = {
+    ...DEFAULT_DESIGN_PARAMS,
+    ...firstDesign,
+    ...(firstSpecies ? { species: firstSpecies } : {}),
+    ...params.design,
+  }
   const all = Object.values(params.nodes).filter((n) =>
     params.levelId ? belongsToLevel(params.nodes, n, params.levelId) : true,
   )
   const walls = all.filter((n) => n.type === 'wall' && Array.isArray(n.start) && Array.isArray(n.end))
-  const assemblies = Object.values(params.nodes).filter((n) => n.type === 'structural:assembly')
   const explicitStoriesAbove = params.design?.storiesAbove
+  const resolveLevelAssembly = (levelKey: string): SceneNodeLike | undefined => {
+    if (levelKey !== 'default') {
+      const matched = assemblies.find((a) => resolveNodeLevelId(params.nodes, a) === levelKey)
+      if (matched) return matched
+    }
+    return assemblies.find((a) => resolveNodeLevelId(params.nodes, a) === null) ?? assemblies[0]
+  }
   const storiesAboveForLevel = (levelKey: string): 0 | 1 | 2 => {
     if (explicitStoriesAbove !== undefined) return explicitStoriesAbove
-    if (levelKey !== 'default') {
-      const lvlAsm = assemblies.find((a) => resolveNodeLevelId(params.nodes, a) === levelKey)
-      const asmStories = (lvlAsm?.designParams as Partial<StructuralDesignParams> | undefined)?.storiesAbove
-      if (asmStories === 0 || asmStories === 1 || asmStories === 2) return asmStories
-    }
+    const lvlAsm = resolveLevelAssembly(levelKey)
+    const asmStories = (lvlAsm?.designParams as Partial<StructuralDesignParams> | undefined)?.storiesAbove
+    if (asmStories === 0 || asmStories === 1 || asmStories === 2) return asmStories
     const fallbackStories = (assemblies[0]?.designParams as Partial<StructuralDesignParams> | undefined)?.storiesAbove
     if (fallbackStories === 0 || fallbackStories === 1 || fallbackStories === 2) return fallbackStories
-    return design.storiesAbove
+    return baseDesign.storiesAbove
   }
-  const requiresPlateWashers = isHighSeismicCategory(design.seismicCategory)
+  const designForLevel = (levelKey: string): StructuralDesignParams => {
+    const lvlAsm = resolveLevelAssembly(levelKey)
+    const asmDesign = ((lvlAsm ?? assemblies[0])?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+    return {
+      ...baseDesign,
+      windMph:
+        params.design?.windMph ??
+        (typeof asmDesign.windMph === 'number' && Number.isFinite(asmDesign.windMph)
+          ? asmDesign.windMph
+          : baseDesign.windMph),
+      seismicCategory: params.design?.seismicCategory ?? asmDesign.seismicCategory ?? baseDesign.seismicCategory,
+      exposure: params.design?.exposure ?? asmDesign.exposure ?? baseDesign.exposure,
+      storiesAbove: storiesAboveForLevel(levelKey),
+    }
+  }
 
   type WallEntry = {
     wall: SceneNodeLike
@@ -287,10 +323,12 @@ export function evaluateBracedWallLines(params: {
 
   for (const levelKey of levelKeys) {
     const targetLevel = levelKey === 'default' ? null : levelKey
-    const levelStoriesAbove = storiesAboveForLevel(levelKey)
+    const levelDesign = designForLevel(levelKey)
+    const levelStoriesAbove = levelDesign.storiesAbove
+    const requiresPlateWashers = isHighSeismicCategory(levelDesign.seismicCategory)
     const requiredPercent = getRequiredBracedWallPercent({
-      windMph: design.windMph,
-      seismicCategory: design.seismicCategory,
+      windMph: levelDesign.windMph,
+      seismicCategory: levelDesign.seismicCategory,
       storiesAbove: levelStoriesAbove,
     })
     for (const axis of ['X', 'Z'] as const) {
@@ -335,7 +373,7 @@ export function evaluateBracedWallLines(params: {
         const portalFt = (wspM + portalExtraM) * METERS_TO_FEET
         const wspPercent = totalFt > 0 ? Math.min(100, Math.round((wspFt / totalFt) * 100)) : 0
         const highLateral =
-          design.windMph >= IRC_WIND_SEISMIC_THRESHOLDS.holdDownWindMph || requiresPlateWashers
+          levelDesign.windMph >= IRC_WIND_SEISMIC_THRESHOLDS.holdDownWindMph || requiresPlateWashers
 
         // Credit WSP piers (>=48") by default; only credit up to 4 CS-PF (16"-48") portal frames when adjacent to openings
         const usesPortal = wspPercent < requiredPercent && portalExtraM > 0
@@ -447,7 +485,7 @@ export function evaluateBracedWallLines(params: {
       // are not independently required shear lines. Never waive stepped exterior walls or lines lacking
       // overlapping passing parallel braced lines on both sides.
       const maxBwlSpacingM =
-        design.windMph >= IRC_WIND_SEISMIC_THRESHOLDS.holdDownWindMph || requiresPlateWashers
+        levelDesign.windMph >= IRC_WIND_SEISMIC_THRESHOLDS.holdDownWindMph || requiresPlateWashers
           ? 10.67
           : 18.29
       const overlapsProj = (a: { minProj: number; maxProj: number }, b: { minProj: number; maxProj: number }) =>
@@ -492,6 +530,15 @@ export function evaluateBracedWallLines(params: {
   return reports
 }
 
+const SEISMIC_CATEGORY_RANK: Readonly<Record<SeismicCategory, number>> = {
+  A: 0,
+  B: 1,
+  C: 2,
+  D0: 3,
+  D1: 4,
+  D2: 5,
+}
+
 /**
  * Trace continuous gravity & uplift load paths across all structural:beam, structural:column,
  * structural:assembly, and structural:connector nodes.
@@ -500,13 +547,27 @@ export function traceStructuralLoadPaths(params: {
   nodes: Readonly<Record<string, SceneNodeLike>>
   design?: Partial<StructuralDesignParams>
 }): LoadPathAnalysisReport {
-  const design = { ...DEFAULT_DESIGN_PARAMS, ...params.design }
   const all = Object.values(params.nodes)
   const beams = all.filter((n) => n.type === 'structural:beam')
   const columns = all.filter((n) => n.type === 'structural:column')
   const connectors = all.filter((n) => n.type === 'structural:connector')
-  const assemblies = all.filter((n) => n.type === 'structural:assembly')
+  const assemblies = sortAssembliesByLevel(
+    params.nodes,
+    all.filter((n) => n.type === 'structural:assembly'),
+  )
   const walls = all.filter((n) => n.type === 'wall' && getWallLengthM(n) > 0)
+  const firstDesign = (assemblies[0]?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+  const rawFirstSpecies = assemblies[0]?.species
+  const firstSpecies =
+    typeof rawFirstSpecies === 'string' && Object.prototype.hasOwnProperty.call(SPECIES_PROPERTIES, rawFirstSpecies)
+      ? (rawFirstSpecies as StructuralDesignParams['species'])
+      : undefined
+  const design: StructuralDesignParams = {
+    ...DEFAULT_DESIGN_PARAMS,
+    ...firstDesign,
+    ...(firstSpecies ? { species: firstSpecies } : {}),
+    ...params.design,
+  }
 
   // Scope TJI floor checks strictly per level so a TJI floor on Level 1 never requires squash blocks on Level 2
   const levelHasTji = (node: SceneNodeLike): boolean => {
@@ -522,8 +583,14 @@ export function traceStructuralLoadPaths(params: {
   // 1. Check every beam's end bearing onto a column or bearing wall
   for (const beam of beams) {
     const beamLvl = resolveNodeLevelId(params.nodes, beam)
-    const start = (beam.start as Vec2 | undefined) ?? [0, 0]
-    const end = (beam.end as Vec2 | undefined) ?? [1, 0]
+    const posOff = Array.isArray(beam.position) && beam.position.length >= 3 ? beam.position : null
+    const dxOff = posOff && typeof posOff[0] === 'number' && Number.isFinite(posOff[0]) ? posOff[0] : 0
+    const dyOff = posOff && typeof posOff[1] === 'number' && Number.isFinite(posOff[1]) ? posOff[1] : 0
+    const dzOff = posOff && typeof posOff[2] === 'number' && Number.isFinite(posOff[2]) ? posOff[2] : 0
+    const rawStart = (beam.start as Vec2 | undefined) ?? [0, 0]
+    const rawEnd = (beam.end as Vec2 | undefined) ?? [1, 0]
+    const start: Vec2 = [rawStart[0] + dxOff, rawStart[1] + dzOff]
+    const end: Vec2 = [rawEnd[0] + dxOff, rawEnd[1] + dzOff]
     const role = String(beam.role ?? 'header')
     const reactionLbs =
       typeof beam.endReactionLbs === 'number' && beam.endReactionLbs > 0
@@ -534,7 +601,8 @@ export function traceStructuralLoadPaths(params: {
             ? 3200
             : 1800
 
-    const beamY = typeof beam.elevationY === 'number' && Number.isFinite(beam.elevationY) ? beam.elevationY : 2.4
+    const beamY =
+      (typeof beam.elevationY === 'number' && Number.isFinite(beam.elevationY) ? beam.elevationY : 2.4) + dyOff
     const beamDepthM =
       (typeof beam.depthIn === 'number' && Number.isFinite(beam.depthIn) && beam.depthIn > 0
         ? beam.depthIn
@@ -666,21 +734,44 @@ export function traceStructuralLoadPaths(params: {
   const hasStraps = connectors.some((c) => c.category === 'tension-strap' || c.category === 'framing-angle')
   const hasHoldDowns = connectors.some((c) => isHoldDownConnector(c))
 
+  let upliftWindMph = design.windMph
+  if (params.design?.windMph === undefined && assemblies.length > 0) {
+    for (const a of assemblies) {
+      const w = (a.designParams as Partial<StructuralDesignParams> | undefined)?.windMph
+      if (typeof w === 'number' && Number.isFinite(w) && w > upliftWindMph) {
+        upliftWindMph = w
+      }
+    }
+  }
+  let upliftSeismicCategory: SeismicCategory = design.seismicCategory
+  if (params.design?.seismicCategory === undefined && assemblies.length > 0) {
+    for (const a of assemblies) {
+      const sc = (a.designParams as Partial<StructuralDesignParams> | undefined)?.seismicCategory
+      if (
+        sc &&
+        Object.prototype.hasOwnProperty.call(SEISMIC_CATEGORY_RANK, sc) &&
+        SEISMIC_CATEGORY_RANK[sc] > SEISMIC_CATEGORY_RANK[upliftSeismicCategory]
+      ) {
+        upliftSeismicCategory = sc
+      }
+    }
+  }
+
   if (
     assemblies.length > 0 &&
     !evaluateIrcWindSeismicCandidate(
       {
         kind: 'structural:assembly',
         pos: [0, 0, 0],
-        designWindMph: design.windMph,
-        seismicDesignCategory: design.seismicCategory,
+        designWindMph: upliftWindMph,
+        seismicDesignCategory: upliftSeismicCategory,
         hasRoofTie: hasRoofTies,
       },
       'audit',
     ).legal
   ) {
     upliftFindings.push(
-      `Wind ${design.windMph} mph / SDC ${design.seismicCategory} requires roof-to-wall hurricane ties (H2.5A/H10A, IRC R802.11).`,
+      `Wind ${upliftWindMph} mph / SDC ${upliftSeismicCategory} requires roof-to-wall hurricane ties (H2.5A/H10A, IRC R802.11).`,
     )
   }
   if (
@@ -689,15 +780,15 @@ export function traceStructuralLoadPaths(params: {
       {
         kind: 'structural:assembly',
         pos: [0, 0, 0],
-        designWindMph: design.windMph,
-        seismicDesignCategory: design.seismicCategory,
+        designWindMph: upliftWindMph,
+        seismicDesignCategory: upliftSeismicCategory,
         hasStrap: hasStraps,
       },
       'audit',
     ).legal
   ) {
     upliftFindings.push(
-      `High wind (>=${IRC_WIND_SEISMIC_THRESHOLDS.strapWindMph} mph) or SDC ${design.seismicCategory} requires continuous wall/floor uplift straps (MSTA36/CS16, WFCM).`,
+      `High wind (>=${IRC_WIND_SEISMIC_THRESHOLDS.strapWindMph} mph) or SDC ${upliftSeismicCategory} requires continuous wall/floor uplift straps (MSTA36/CS16, WFCM).`,
     )
   }
   if (
@@ -706,14 +797,14 @@ export function traceStructuralLoadPaths(params: {
       {
         kind: 'structural:assembly',
         pos: [0, 0, 0],
-        designWindMph: design.windMph,
-        seismicDesignCategory: design.seismicCategory,
+        designWindMph: upliftWindMph,
+        seismicDesignCategory: upliftSeismicCategory,
         hasHoldDown: hasHoldDowns,
       },
       'audit',
     ).legal
   ) {
-    upliftFindings.push(`SDC ${design.seismicCategory} / ${design.windMph} mph wind requires foundation hold-downs (HDU/STHD14).`)
+    upliftFindings.push(`SDC ${upliftSeismicCategory} / ${upliftWindMph} mph wind requires foundation hold-downs (HDU/STHD14).`)
   }
 
   // Verify each individual column has a post base (when on a foundation footing) and (when supporting a beam on the same level) a post cap

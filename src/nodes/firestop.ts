@@ -43,6 +43,7 @@ export const FirestopMaterialEnum = z.enum([
 export const StructuralFirestopNode = BaseNode.extend({
   id: objectId('strfs'),
   type: nodeType('structural:firestop'),
+  position: z.tuple([z.number(), z.number(), z.number()]).optional(),
   start: z.tuple([z.number(), z.number()]).default([0, 0]),
   end: z.tuple([z.number(), z.number()]).default([2.4384, 0]),
   elevationY: z.number().default(2.4),
@@ -50,6 +51,7 @@ export const StructuralFirestopNode = BaseNode.extend({
   thicknessM: z.number().min(0.01).max(1).default(0.089),
   firestopKind: FirestopKindEnum.default('wall-vertical-10ft'),
   material: FirestopMaterialEnum.default('2x-lumber'),
+  quantity: z.number().int().min(1).max(500).default(1),
   codeRef: z.string().default('IRC R302.11(2)'),
   hostWallId: z.string().optional(),
   penetratingNodeId: z.string().optional(),
@@ -59,11 +61,19 @@ export const StructuralFirestopNode = BaseNode.extend({
 export type StructuralFirestopNode = z.infer<typeof StructuralFirestopNode>
 
 export function getStructuralFirestopPorts(node: StructuralFirestopNode): NodePort[] {
-  const sx = Number.isFinite(node.start[0]) ? node.start[0] : 0
-  const sz = Number.isFinite(node.start[1]) ? node.start[1] : 0
-  const ex = Number.isFinite(node.end[0]) ? node.end[0] : sx + 1
-  const ez = Number.isFinite(node.end[1]) ? node.end[1] : sz
-  const elevY = Number.isFinite(node.elevationY) ? node.elevationY : 2.4
+  const pos = Array.isArray(node.position) ? node.position : [0, 0, 0]
+  const dx = typeof pos[0] === 'number' && Number.isFinite(pos[0]) ? pos[0] : 0
+  const dy = typeof pos[1] === 'number' && Number.isFinite(pos[1]) ? pos[1] : 0
+  const dz = typeof pos[2] === 'number' && Number.isFinite(pos[2]) ? pos[2] : 0
+  const rawSx = Number.isFinite(node.start[0]) ? node.start[0] : 0
+  const rawSz = Number.isFinite(node.start[1]) ? node.start[1] : 0
+  const rawEx = Number.isFinite(node.end[0]) ? node.end[0] : rawSx + 1
+  const rawEz = Number.isFinite(node.end[1]) ? node.end[1] : rawSz
+  const sx = rawSx + dx
+  const sz = rawSz + dz
+  const ex = rawEx + dx
+  const ez = rawEz + dz
+  const elevY = (Number.isFinite(node.elevationY) ? node.elevationY : 2.4) + dy
   const heightM = Number.isFinite(node.heightM) && node.heightM > 0 ? node.heightM : 0.3
   return [
     {
@@ -113,8 +123,17 @@ export function buildStructuralFirestopFloorplan(
   node: StructuralFirestopNode,
   _ctx: GeometryContext,
 ): FloorplanGeometry {
-  const [sx, sz] = node.start
-  const [ex, ez] = node.end
+  const pos = Array.isArray(node.position) ? node.position : [0, 0, 0]
+  const dx = typeof pos[0] === 'number' && Number.isFinite(pos[0]) ? pos[0] : 0
+  const dz = typeof pos[2] === 'number' && Number.isFinite(pos[2]) ? pos[2] : 0
+  const rawSx = Number.isFinite(node.start[0]) ? node.start[0] : 0
+  const rawSz = Number.isFinite(node.start[1]) ? node.start[1] : 0
+  const rawEx = Number.isFinite(node.end[0]) ? node.end[0] : rawSx + 1
+  const rawEz = Number.isFinite(node.end[1]) ? node.end[1] : rawSz
+  const sx = rawSx + dx
+  const sz = rawSz + dz
+  const ex = rawEx + dx
+  const ez = rawEz + dz
   const stroke = node.firestopKind === 'penetration-firestop' ? '#ef4444' : '#f97316'
   const children: FloorplanGeometry[] = [
     { kind: 'line', x1: sx, y1: sz, x2: ex, y2: ez, stroke, strokeWidth: 0.04 },
@@ -140,6 +159,7 @@ export const structuralFirestopRenderDefinition: NodeDefinition<typeof Structura
     thicknessM: 0.089,
     firestopKind: 'wall-vertical-10ft',
     material: '2x-lumber',
+    quantity: 1,
     codeRef: 'IRC R302.11(2)',
   }),
   capabilities: {

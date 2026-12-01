@@ -29,6 +29,7 @@ import {
   INCHES_TO_METERS,
   METERS_TO_FEET,
   type RoofSystemKind,
+  SPECIES_PROPERTIES,
   type SceneNodeLike,
   type StructuralDesignParams,
   type StudSpacingIn,
@@ -36,6 +37,8 @@ import {
   type Vec3,
   belongsToLevel,
   getConnectorBySku,
+  resolveNodeLevelId,
+  sortAssembliesByLevel,
 } from './irc/tables'
 
 export type AgentOperationChanges = {
@@ -61,6 +64,55 @@ function toCreateChanges(
       node: n,
       parentId: (n.parentId as string | null) ?? fallbackParentId,
     })),
+  }
+}
+
+function isFiniteVec2(v: unknown): v is Vec2 {
+  return (
+    Array.isArray(v) &&
+    v.length >= 2 &&
+    typeof v[0] === 'number' &&
+    Number.isFinite(v[0]) &&
+    typeof v[1] === 'number' &&
+    Number.isFinite(v[1])
+  )
+}
+
+function isFiniteVec3(v: unknown): v is Vec3 {
+  return (
+    Array.isArray(v) &&
+    v.length >= 3 &&
+    typeof v[0] === 'number' &&
+    Number.isFinite(v[0]) &&
+    typeof v[1] === 'number' &&
+    Number.isFinite(v[1]) &&
+    typeof v[2] === 'number' &&
+    Number.isFinite(v[2])
+  )
+}
+
+function resolveLevelDesignParams(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  levelId?: string | null,
+): StructuralDesignParams {
+  const assemblies = sortAssembliesByLevel(
+    nodes,
+    Object.values(nodes).filter((n) => n.type === 'structural:assembly'),
+  )
+  const lvlAsm = levelId
+    ? assemblies.find((a) => resolveNodeLevelId(nodes, a) === levelId)
+    : assemblies.find((a) => resolveNodeLevelId(nodes, a) === null) ?? assemblies[0]
+  const targetAsm = lvlAsm ?? assemblies[0]
+  const asmDesign = (targetAsm?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+  const rawSpecies = targetAsm?.species
+  const asmSpecies =
+    typeof rawSpecies === 'string' && Object.prototype.hasOwnProperty.call(SPECIES_PROPERTIES, rawSpecies)
+      ? (rawSpecies as StructuralDesignParams['species'])
+      : undefined
+  return {
+    ...DEFAULT_DESIGN_PARAMS,
+    ...asmDesign,
+    ...(asmSpecies ? { species: asmSpecies } : {}),
   }
 }
 
@@ -105,7 +157,7 @@ export const structuralAgentOperations = {
   },
 
   structural_place_beam(
-    _nodes: Readonly<Record<string, SceneNodeLike>>,
+    nodes: Readonly<Record<string, SceneNodeLike>>,
     args: {
       levelId?: string | null
       name?: string
@@ -125,24 +177,45 @@ export const structuralAgentOperations = {
       autoPlaceHangers?: boolean
     },
   ): AgentOperationResult {
-    const spanFt = Math.max(
-      1,
-      Math.hypot(args.end[0] - args.start[0], args.end[1] - args.start[1]) * METERS_TO_FEET,
-    )
+    if (
+      !isFiniteVec2(args.start) ||
+      !isFiniteVec2(args.end) ||
+      (args.elevationY !== undefined && (typeof args.elevationY !== 'number' || !Number.isFinite(args.elevationY)))
+    ) {
+      return {
+        ok: false,
+        tool: 'structural_place_beam',
+        text: 'Invalid non-finite beam start, end, or elevationY coordinates.',
+        data: { start: args.start, end: args.end, elevationY: args.elevationY },
+      }
+    }
+    const rawSpanM = Math.hypot(args.end[0] - args.start[0], args.end[1] - args.start[1])
+    if (!Number.isFinite(rawSpanM) || rawSpanM < 0.05) {
+      return {
+        ok: false,
+        tool: 'structural_place_beam',
+        text: 'Beam start and end points are degenerate (< 0.05 m span).',
+        data: { start: args.start, end: args.end, spanM: rawSpanM },
+      }
+    }
+    const spanFt = Math.max(1, rawSpanM * METERS_TO_FEET)
     const role = args.role ?? 'floor-girder'
     const isRoofRole =
       role === 'ridge-beam' ||
       role === 'hip-beam' ||
       role === 'valley-beam' ||
       role === 'porch-beam'
+    const levelDesign = resolveLevelDesignParams(nodes, args.levelId)
     const effectiveLivePsf =
       args.liveLoadPsf ??
-      (isRoofRole ? DEFAULT_DESIGN_PARAMS.roofLiveLoadPsf : DEFAULT_DESIGN_PARAMS.floorLiveLoadPsf)
+      (isRoofRole ? levelDesign.roofLiveLoadPsf : levelDesign.floorLiveLoadPsf)
     const effectiveDeadPsf =
       args.deadLoadPsf ??
-      (isRoofRole ? DEFAULT_DESIGN_PARAMS.roofDeadLoadPsf : DEFAULT_DESIGN_PARAMS.floorDeadLoadPsf)
+      (isRoofRole ? levelDesign.roofDeadLoadPsf : levelDesign.floorDeadLoadPsf)
     const effectiveSnowPsf =
-      args.snowLoadPsf ?? (isRoofRole || role === 'header' ? DEFAULT_DESIGN_PARAMS.groundSnowPsf : 0)
+      args.snowLoadPsf ?? (isRoofRole || role === 'header' ? levelDesign.groundSnowPsf : 0)
+    const effectiveSpecies = args.species ?? levelDesign.species
+    const effectiveStoriesSupported = args.storiesSupported ?? (isRoofRole ? 0 : levelDesign.storiesAbove)
     const check = sizeBeamOrHeader({
       spanFt,
       tributaryWidthFt: args.tributaryWidthFt ?? 12,
@@ -152,8 +225,8 @@ export const structuralAgentOperations = {
       deadLoadPsf: effectiveDeadPsf,
       snowLoadPsf: effectiveSnowPsf,
       pointLoadLbs: args.pointLoadLbs,
-      species: args.species,
-      storiesSupported: args.storiesSupported,
+      species: effectiveSpecies,
+      storiesSupported: effectiveStoriesSupported,
     })
 
     const beamId = makeOpId('strbm')
@@ -173,12 +246,16 @@ export const structuralAgentOperations = {
         plyCount: check.entry.plyCount,
         widthIn: check.entry.widthIn,
         depthIn: check.entry.depthIn,
-        species: args.species ?? DEFAULT_DESIGN_PARAMS.species,
+        species: effectiveSpecies,
         mountStyle: args.mountStyle ?? 'flush',
         tributaryWidthFt: args.tributaryWidthFt ?? 12,
         liveLoadPsf: effectiveLivePsf,
         deadLoadPsf: effectiveDeadPsf,
         snowLoadPsf: effectiveSnowPsf,
+        ...(typeof args.pointLoadLbs === 'number' && Number.isFinite(args.pointLoadLbs) && args.pointLoadLbs >= 0
+          ? { pointLoadLbs: args.pointLoadLbs }
+          : {}),
+        ...(args.storiesSupported !== undefined ? { storiesSupported: args.storiesSupported } : {}),
         bearingLengthIn: check.requiredBearingIn,
         jackStudsEachEnd: check.jackStudsEachEnd,
         endReactionLbs: check.shearLbs,
@@ -219,7 +296,7 @@ export const structuralAgentOperations = {
   },
 
   structural_place_column(
-    _nodes: Readonly<Record<string, SceneNodeLike>>,
+    nodes: Readonly<Record<string, SceneNodeLike>>,
     args: {
       levelId?: string | null
       name?: string
@@ -235,14 +312,27 @@ export const structuralAgentOperations = {
       autoPlaceBaseAndCap?: boolean
     },
   ): AgentOperationResult {
+    if (
+      !isFiniteVec3(args.position) ||
+      (args.heightM !== undefined && (typeof args.heightM !== 'number' || !Number.isFinite(args.heightM) || args.heightM <= 0)) ||
+      (args.axialLoadLbs !== undefined && (typeof args.axialLoadLbs !== 'number' || !Number.isFinite(args.axialLoadLbs) || args.axialLoadLbs < 0))
+    ) {
+      return {
+        ok: false,
+        tool: 'structural_place_column',
+        text: 'Invalid non-finite column position, heightM, or axialLoadLbs.',
+        data: { position: args.position, heightM: args.heightM, axialLoadLbs: args.axialLoadLbs },
+      }
+    }
+    const levelDesign = resolveLevelDesignParams(nodes, args.levelId)
     const heightM = args.heightM ?? 2.7432
     const axialLoadLbs = args.axialLoadLbs ?? 6000
     const sizing = sizeColumnAndFooting({
       axialLoadLbs,
       unbracedHeightFt: heightM * METERS_TO_FEET,
       preferredType: args.preferredType,
-      soilBearingPsf: args.soilBearingPsf ?? 1500,
-      frostDepthIn: args.frostDepthIn ?? 36,
+      soilBearingPsf: args.soilBearingPsf ?? levelDesign.soilBearingPsf,
+      frostDepthIn: args.frostDepthIn ?? levelDesign.frostDepthIn,
     })
 
     const colId = makeOpId('strcol')
@@ -331,6 +421,18 @@ export const structuralAgentOperations = {
       attachedNodeIds?: string[]
     },
   ): AgentOperationResult {
+    if (
+      !isFiniteVec3(args.position) ||
+      (args.rotation !== undefined && (typeof args.rotation !== 'number' || !Number.isFinite(args.rotation))) ||
+      (args.quantity !== undefined && (typeof args.quantity !== 'number' || !Number.isFinite(args.quantity) || args.quantity < 1))
+    ) {
+      return {
+        ok: false,
+        tool: 'structural_place_connector',
+        text: 'Invalid non-finite connector position, rotation, or quantity.',
+        data: { position: args.position, rotation: args.rotation, quantity: args.quantity },
+      }
+    }
     const cat = getConnectorBySku(args.sku)
     if (!cat) {
       return {
@@ -350,7 +452,7 @@ export const structuralAgentOperations = {
       rotation: args.rotation ?? 0,
       category: cat.category,
       sku: cat.sku,
-      quantity: args.quantity ?? 1,
+      quantity: Math.max(1, Math.round(args.quantity ?? 1)),
       fastenerSpec: cat.fastenerSpec,
       upliftCapacityLbs: cat.upliftLbs,
       downloadCapacityLbs: cat.downloadLbs,
@@ -374,6 +476,7 @@ export const structuralAgentOperations = {
       name?: string
       firestopKind: FirestopKind
       material?: FirestopMaterial
+      quantity?: number
       start: Vec2
       end: Vec2
       elevationY?: number
@@ -392,6 +495,30 @@ export const structuralAgentOperations = {
         data: { firestopKind: args.firestopKind },
       }
     }
+    if (
+      !isFiniteVec2(args.start) ||
+      !isFiniteVec2(args.end) ||
+      (args.elevationY !== undefined && (typeof args.elevationY !== 'number' || !Number.isFinite(args.elevationY))) ||
+      (args.heightM !== undefined && (typeof args.heightM !== 'number' || !Number.isFinite(args.heightM) || args.heightM <= 0)) ||
+      (args.thicknessM !== undefined && (typeof args.thicknessM !== 'number' || !Number.isFinite(args.thicknessM) || args.thicknessM <= 0)) ||
+      (args.quantity !== undefined && (typeof args.quantity !== 'number' || !Number.isFinite(args.quantity) || args.quantity < 1))
+    ) {
+      return {
+        ok: false,
+        tool: 'structural_place_firestop',
+        text: 'Invalid non-finite firestop coordinates, dimensions, or quantity.',
+        data: { start: args.start, end: args.end, elevationY: args.elevationY },
+      }
+    }
+    const rawSpanM = Math.hypot(args.end[0] - args.start[0], args.end[1] - args.start[1])
+    if (args.firestopKind !== 'penetration-firestop' && (!Number.isFinite(rawSpanM) || rawSpanM < 0.05)) {
+      return {
+        ok: false,
+        tool: 'structural_place_firestop',
+        text: `Firestop (${args.firestopKind}) start and end points are degenerate (< 0.05 m span).`,
+        data: { start: args.start, end: args.end, spanM: rawSpanM },
+      }
+    }
     const rule = FIRESTOP_RULES[args.firestopKind]
     const material = args.material ?? rule.defaultMaterial
     if (!isApprovedFirestopMaterial(args.firestopKind, material)) {
@@ -408,6 +535,7 @@ export const structuralAgentOperations = {
       }
     }
     const id = makeOpId('strfs')
+    const qty = Math.max(1, Math.round(args.quantity ?? 1))
     const node: SceneNodeLike = {
       id,
       type: 'structural:firestop',
@@ -420,6 +548,7 @@ export const structuralAgentOperations = {
       thicknessM: args.thicknessM ?? 1.5 * INCHES_TO_METERS,
       firestopKind: args.firestopKind,
       material,
+      quantity: qty,
       codeRef: rule.codeRef,
       hostWallId: args.hostWallId,
       penetratingNodeId: args.penetratingNodeId,
@@ -447,6 +576,7 @@ export const structuralAgentOperations = {
       floorSystem?: FloorSystemKind
       roofSystem?: RoofSystemKind
       pitchRiseOver12?: number
+      pointLoadLbs?: number
       axialLoadLbs?: number
       unbracedHeightFt?: number
       upliftDemandLbs?: number
@@ -471,8 +601,9 @@ export const structuralAgentOperations = {
         liveLoadPsf: isRoofRole ? design.roofLiveLoadPsf : design.floorLiveLoadPsf,
         deadLoadPsf: isRoofRole ? design.roofDeadLoadPsf : design.floorDeadLoadPsf,
         snowLoadPsf: design.groundSnowPsf,
+        pointLoadLbs: args.pointLoadLbs,
         species: args.species ?? design.species,
-        storiesSupported: design.storiesAbove,
+        storiesSupported: isRoofRole ? 0 : design.storiesAbove,
       })
       return {
         ok: res.passes,
@@ -491,8 +622,13 @@ export const structuralAgentOperations = {
         liveLoadPsf: design.floorLiveLoadPsf,
         deadLoadPsf: design.floorDeadLoadPsf,
       })
+      const floorOk =
+        Number.isFinite(res.clearSpanFt) &&
+        res.clearSpanFt > 0 &&
+        res.effectiveSpanFt <= res.maxAllowableSpanFt + 1e-6 &&
+        (!res.recommendedGirder || res.recommendedGirder.passes)
       return {
-        ok: true,
+        ok: floorOk,
         tool: 'structural_size_member',
         text: `Sized floor: ${res.memberLabel} (girders needed: ${res.girderLinesNeeded}, hanger ${res.joistHangerSku}).`,
         data: { result: res },
@@ -507,8 +643,13 @@ export const structuralAgentOperations = {
         design,
         spacingIn: args.spacingIn,
       })
+      const roofOk =
+        Number.isFinite(res.actualHorizontalRunFt) &&
+        res.actualHorizontalRunFt > 0 &&
+        res.actualHorizontalRunFt <= res.maxHorizontalRunFt + 1e-6 &&
+        (!res.recommendedRidgeBeam || res.recommendedRidgeBeam.passes)
       return {
-        ok: true,
+        ok: roofOk,
         tool: 'structural_size_member',
         text: `Sized roof: ${res.memberLabel} (hurricane tie ${res.hurricaneTieSku}, structural ridge beam: ${res.needsStructuralRidgeBeam}).`,
         data: { result: res },
@@ -530,23 +671,31 @@ export const structuralAgentOperations = {
       }
     }
     if (args.memberKind === 'hurricane-tie') {
+      const demand = args.upliftDemandLbs ?? 0
       const sku = selectHurricaneTieSku({
         windMph: design.windMph,
         exposure: design.exposure,
         seismicCategory: design.seismicCategory,
-        upliftDemandLbs: args.upliftDemandLbs ?? 0,
+        upliftDemandLbs: demand,
       })
       const cat = getConnectorBySku(sku)
+      const tieOk =
+        Boolean(cat) &&
+        Number.isFinite(demand) &&
+        demand >= 0 &&
+        (cat?.upliftLbs ?? 0) >= demand
       return {
-        ok: true,
+        ok: tieOk,
         tool: 'structural_size_member',
         text: `Recommended hurricane tie: ${sku} (${cat?.name ?? sku}, uplift ${cat?.upliftLbs ?? 0} lbs).`,
         data: { sku, spec: cat },
       }
     }
-    const hd = selectHoldDownSku(args.upliftDemandLbs ?? 4500)
+    const demand = args.upliftDemandLbs ?? 4500
+    const hd = selectHoldDownSku(demand)
+    const hdOk = Number.isFinite(demand) && demand >= 0 && hd.upliftLbs >= demand
     return {
-      ok: true,
+      ok: hdOk,
       tool: 'structural_size_member',
       text: `Recommended hold-down: ${hd.sku} (${hd.name}, uplift ${hd.upliftLbs} lbs, ${hd.fastenerSpec}).`,
       data: { spec: hd },

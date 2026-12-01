@@ -2,7 +2,9 @@ node_modules/
 dist/
 assets/cad/*.glb
 .agent/
-task.md
+GEMINI_INFLIGHT.md
+*task.md
+*.db*
 .DS_Store
 *.log
 assets/

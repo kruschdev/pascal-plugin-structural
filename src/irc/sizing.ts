@@ -432,11 +432,33 @@ export function sizeFloorSystem(params: {
     }
   }
 
+  const effLivePsf = posFiniteOr(liveLoadPsf, 40)
+  const effDeadPsf = nonNegFiniteOr(deadLoadPsf, 10)
+  const loadSpanFactor = Math.min(
+    1,
+    Math.pow(40 / Math.max(20, effLivePsf), 1 / 3),
+    Math.sqrt(50 / Math.max(25, effLivePsf + effDeadPsf)),
+  )
+
   if (system === 'open-web-truss') {
-    const depthIn = clearSpanFt > 26 ? 24 : clearSpanFt > 20 ? 18 : clearSpanFt > 15 ? 14 : 12
-    const maxSpan = depthIn === 24 ? 32 : depthIn === 18 ? 26 : depthIn === 14 ? 21 : 17
-    const girderLinesNeeded = clearSpanFt > maxSpan ? Math.ceil(clearSpanFt / maxSpan) - 1 : 0
+    const scaledTrussSpan = (base: number) =>
+      loadSpanFactor === 1 ? base : Number((base * loadSpanFactor).toFixed(2))
+    const maxTrussSpan = scaledTrussSpan(32)
+    const girderLinesNeeded =
+      clearSpanFt > maxTrussSpan
+        ? Math.min(3, Math.ceil(clearSpanFt / maxTrussSpan) - 1)
+        : 0
     const effectiveSpanFt = clearSpanFt / (girderLinesNeeded + 1)
+    const depthIn =
+      effectiveSpanFt > 26 * loadSpanFactor
+        ? 24
+        : effectiveSpanFt > 20 * loadSpanFactor
+          ? 18
+          : effectiveSpanFt > 15 * loadSpanFactor
+            ? 14
+            : 12
+    const baseMaxSpan = depthIn === 24 ? 32 : depthIn === 18 ? 26 : depthIn === 14 ? 21 : 17
+    const maxSpan = scaledTrussSpan(baseMaxSpan)
     const recommendedGirder =
       girderLinesNeeded > 0
         ? sizeBeamOrHeader({
@@ -444,8 +466,8 @@ export function sizeFloorSystem(params: {
             tributaryWidthFt: effectiveSpanFt,
             role: 'floor-girder',
             preferredFamily: 'lvl',
-            liveLoadPsf,
-            deadLoadPsf,
+            liveLoadPsf: effLivePsf,
+            deadLoadPsf: effDeadPsf,
             species,
           })
         : undefined
@@ -465,8 +487,12 @@ export function sizeFloorSystem(params: {
   }
 
   if (system === 'tji-ijoist') {
+    const scaledTjiSpan = (t: TjiIJoistEntry) =>
+      loadSpanFactor === 1
+        ? t.maxSpanFt[spacingIn]
+        : Number((t.maxSpanFt[spacingIn] * loadSpanFactor).toFixed(2))
     const pickTji = (span: number) =>
-      TJI_IJOIST_CATALOG.find((t) => t.maxSpanFt[spacingIn] >= span)
+      TJI_IJOIST_CATALOG.find((t) => scaledTjiSpan(t) >= span)
     let girderLinesNeeded = 0
     let tji = pickTji(clearSpanFt)
     while (!tji && girderLinesNeeded < 3) {
@@ -482,8 +508,8 @@ export function sizeFloorSystem(params: {
             tributaryWidthFt: effectiveSpanFt,
             role: 'floor-girder',
             preferredFamily: 'lvl',
-            liveLoadPsf,
-            deadLoadPsf,
+            liveLoadPsf: effLivePsf,
+            deadLoadPsf: effDeadPsf,
             species,
           })
         : undefined
@@ -492,7 +518,7 @@ export function sizeFloorSystem(params: {
       memberLabel: `${chosen.series} ${chosen.depthIn}" I-Joist @ ${spacingIn}" OC`,
       depthIn: chosen.depthIn,
       spacingIn,
-      maxAllowableSpanFt: chosen.maxSpanFt[spacingIn],
+      maxAllowableSpanFt: scaledTjiSpan(chosen),
       clearSpanFt,
       girderLinesNeeded,
       effectiveSpanFt: Number(effectiveSpanFt.toFixed(2)),
@@ -506,7 +532,11 @@ export function sizeFloorSystem(params: {
   // Dimensional lumber multi-species lookup (IRC Table R502.3.1(2))
   const sizes: Array<'2x6' | '2x8' | '2x10' | '2x12'> = ['2x8', '2x10', '2x12']
   const table = FLOOR_JOIST_SPANS_FT[species]
-  const pickDim = (span: number) => sizes.find((s) => table[s][spacingIn] >= span)
+  const scaledDimSpan = (s: '2x6' | '2x8' | '2x10' | '2x12') =>
+    loadSpanFactor === 1
+      ? table[s][spacingIn]
+      : Number((table[s][spacingIn] * loadSpanFactor).toFixed(2))
+  const pickDim = (span: number) => sizes.find((s) => scaledDimSpan(s) >= span)
 
   let girderLinesNeeded = 0
   let chosenSize = pickDim(clearSpanFt)
@@ -526,8 +556,8 @@ export function sizeFloorSystem(params: {
           spanFt: Math.min(crossLengthFt, 14),
           tributaryWidthFt: effectiveSpanFt,
           role: 'floor-girder',
-          liveLoadPsf,
-          deadLoadPsf,
+          liveLoadPsf: effLivePsf,
+          deadLoadPsf: effDeadPsf,
           species,
         })
       : undefined
@@ -537,7 +567,7 @@ export function sizeFloorSystem(params: {
     memberLabel: `${finalSize} ${SPECIES_PROPERTIES[species].label} @ ${spacingIn}" OC`,
     depthIn,
     spacingIn,
-    maxAllowableSpanFt: table[finalSize][spacingIn],
+    maxAllowableSpanFt: scaledDimSpan(finalSize),
     clearSpanFt,
     girderLinesNeeded,
     effectiveSpanFt: Number(effectiveSpanFt.toFixed(2)),

@@ -16,10 +16,12 @@ import { type StructuralBomSummary, generateStructuralBom } from './pricing'
 import {
   DEFAULT_DESIGN_PARAMS,
   METERS_TO_FEET,
+  SPECIES_PROPERTIES,
   type SceneNodeLike,
   type StructuralDesignParams,
   type Vec2,
   getConnectorBySku,
+  sortAssembliesByLevel,
 } from './tables'
 
 export type BeamScheduleRow = {
@@ -109,11 +111,20 @@ export function generateStructuralSchedulePack(
   designOverride?: Partial<StructuralDesignParams>,
 ): StructuralSchedulePack {
   const all = Object.values(nodes)
-  const assemblies = all.filter((n) => n.type === 'structural:assembly')
+  const assemblies = sortAssembliesByLevel(
+    nodes,
+    all.filter((n) => n.type === 'structural:assembly'),
+  )
   const firstDesign = (assemblies[0]?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+  const rawFirstSpecies = assemblies[0]?.species
+  const firstSpecies =
+    typeof rawFirstSpecies === 'string' && Object.prototype.hasOwnProperty.call(SPECIES_PROPERTIES, rawFirstSpecies)
+      ? (rawFirstSpecies as StructuralDesignParams['species'])
+      : undefined
   const designParams: StructuralDesignParams = {
     ...DEFAULT_DESIGN_PARAMS,
     ...firstDesign,
+    ...(firstSpecies ? { species: firstSpecies } : {}),
     ...designOverride,
   }
 
@@ -179,7 +190,9 @@ export function generateStructuralSchedulePack(
 
   const conMap = new Map<string, number>()
   for (const c of all.filter((n) => n.type === 'structural:connector')) {
-    const sku = String(c.sku ?? 'H2.5A')
+    const rawSku = typeof c.sku === 'string' && c.sku.trim() ? c.sku.trim() : 'H2.5A'
+    const cat = getConnectorBySku(rawSku)
+    const sku = cat?.sku ?? rawSku
     conMap.set(sku, (conMap.get(sku) ?? 0) + Math.max(1, Math.round(safePosNum(c.quantity, 1))))
   }
   const connectors: ConnectorScheduleRow[] = [...conMap.entries()].map(([sku, qty]) => {
@@ -203,7 +216,9 @@ export function generateStructuralSchedulePack(
       const e = safeVec2(f.end, [1, 0])
       const rawLen = Math.hypot(e[0] - s[0], e[1] - s[1]) * METERS_TO_FEET
       const lenFt = Number((Number.isFinite(rawLen) ? rawLen : 0).toFixed(1))
-      const elevFt = Number((finiteNum(f.elevationY, 0) * METERS_TO_FEET).toFixed(1))
+      const dyOff =
+        Array.isArray(f.position) && f.position.length >= 3 ? finiteNum(f.position[1], 0) : 0
+      const elevFt = Number(((finiteNum(f.elevationY, 0) + dyOff) * METERS_TO_FEET).toFixed(1))
       return {
         id: f.id,
         firestopKind: String(f.firestopKind ?? 'wall-vertical-10ft'),
@@ -215,8 +230,8 @@ export function generateStructuralSchedulePack(
       }
     })
 
-  const loadPath = traceStructuralLoadPaths({ nodes, design: designParams })
-  const audit = auditStructuralScene(nodes, designParams)
+  const loadPath = traceStructuralLoadPaths({ nodes, design: designOverride })
+  const audit = auditStructuralScene(nodes, designOverride)
   const bom = generateStructuralBom(nodes)
 
   return {

@@ -33,6 +33,7 @@ import {
   type FloorSystemKind,
   INCHES_TO_METERS,
   METERS_TO_FEET,
+  SPECIES_PROPERTIES,
   type SceneNodeLike,
   type StructuralDesignParams,
   type Vec2,
@@ -43,6 +44,7 @@ import {
   isHighestWalledLevelInBuilding,
   resolveNodeLevelId,
   sameLevelOrUnscoped,
+  sortAssembliesByLevel,
 } from './tables'
 
 export type AuditSeverity = 'error' | 'warning' | 'info'
@@ -173,20 +175,34 @@ export function auditStructuralScene(
   designOverride?: Partial<StructuralDesignParams>,
 ): StructuralAuditReport {
   const all = Object.values(nodes)
-  const assemblies = all.filter((n) => n.type === 'structural:assembly')
+  const assemblies = sortAssembliesByLevel(
+    nodes,
+    all.filter((n) => n.type === 'structural:assembly'),
+  )
+  const resolveAsmSpecies = (asm: SceneNodeLike | undefined): StructuralDesignParams['species'] | undefined => {
+    const rawSpecies = asm?.species
+    return typeof rawSpecies === 'string' && Object.prototype.hasOwnProperty.call(SPECIES_PROPERTIES, rawSpecies)
+      ? (rawSpecies as StructuralDesignParams['species'])
+      : undefined
+  }
   const firstDesign = (assemblies[0]?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+  const firstSpecies = resolveAsmSpecies(assemblies[0])
   const design: StructuralDesignParams = {
     ...DEFAULT_DESIGN_PARAMS,
     ...firstDesign,
+    ...(firstSpecies ? { species: firstSpecies } : {}),
     ...designOverride,
   }
   const designForNode = (node: SceneNodeLike): StructuralDesignParams => {
     const nodeLvl = resolveNodeLevelId(nodes, node)
     const lvlAsm = nodeLvl ? assemblies.find((a) => resolveNodeLevelId(nodes, a) === nodeLvl) : undefined
-    const asmDesign = ((lvlAsm ?? assemblies[0])?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+    const targetAsm = lvlAsm ?? assemblies[0]
+    const asmDesign = (targetAsm?.designParams as Partial<StructuralDesignParams> | undefined) ?? {}
+    const asmSpecies = resolveAsmSpecies(targetAsm)
     return {
       ...DEFAULT_DESIGN_PARAMS,
       ...asmDesign,
+      ...(asmSpecies ? { species: asmSpecies } : {}),
       ...designOverride,
     }
   }
@@ -211,8 +227,13 @@ export function auditStructuralScene(
 
   // 1. Audit every structural:beam for bending, shear, L/360 deflection, bearing, and jack studs
   for (const beam of beams) {
-    const start = (beam.start as Vec2 | undefined) ?? [0, 0]
-    const end = (beam.end as Vec2 | undefined) ?? [1, 0]
+    const posOff = Array.isArray(beam.position) && beam.position.length >= 3 ? beam.position : null
+    const dxOff = posOff && typeof posOff[0] === 'number' && Number.isFinite(posOff[0]) ? posOff[0] : 0
+    const dzOff = posOff && typeof posOff[2] === 'number' && Number.isFinite(posOff[2]) ? posOff[2] : 0
+    const rawStart = (beam.start as Vec2 | undefined) ?? [0, 0]
+    const rawEnd = (beam.end as Vec2 | undefined) ?? [1, 0]
+    const start: Vec2 = [rawStart[0] + dxOff, rawStart[1] + dzOff]
+    const end: Vec2 = [rawEnd[0] + dxOff, rawEnd[1] + dzOff]
     const rawSpanM = Math.hypot(end[0] - start[0], end[1] - start[1])
     const spanFt = Number.isFinite(rawSpanM) ? Math.max(1, rawSpanM * METERS_TO_FEET) : 1
     const family = (beam.beamType as BeamMaterialFamily | undefined) ?? 'lvl'
@@ -238,6 +259,10 @@ export function auditStructuralScene(
     })
 
     const nodeDesign = designForNode(beam)
+    const explicitStoriesSupported =
+      beam.storiesSupported === 0 || beam.storiesSupported === 1 || beam.storiesSupported === 2
+        ? beam.storiesSupported
+        : undefined
     const check = checkBeamEntry(entry, {
       spanFt,
       tributaryWidthFt: tribFt,
@@ -258,8 +283,12 @@ export function auditStructuralScene(
         typeof beam.snowLoadPsf === 'number' && Number.isFinite(beam.snowLoadPsf) && beam.snowLoadPsf >= 0
           ? beam.snowLoadPsf
           : nodeDesign.groundSnowPsf,
+      pointLoadLbs:
+        typeof beam.pointLoadLbs === 'number' && Number.isFinite(beam.pointLoadLbs) && beam.pointLoadLbs >= 0
+          ? beam.pointLoadLbs
+          : undefined,
       species: typeof beam.species === 'string' ? (beam.species as StructuralDesignParams['species']) : nodeDesign.species,
-      storiesSupported: isRoofRole ? 0 : nodeDesign.storiesAbove,
+      storiesSupported: explicitStoriesSupported ?? (isRoofRole ? 0 : nodeDesign.storiesAbove),
     })
 
     if (!check.passes) {
@@ -537,12 +566,18 @@ export function auditStructuralScene(
         ) {
           return false
         }
-        const elevDiff = Math.abs(
-          (typeof fs.elevationY === 'number' ? fs.elevationY : req.elevationY) - req.elevationY,
-        )
+        const fsPos = Array.isArray(fs.position) && fs.position.length >= 3 ? fs.position : null
+        const fsDx = fsPos && typeof fsPos[0] === 'number' && Number.isFinite(fsPos[0]) ? fsPos[0] : 0
+        const fsDy = fsPos && typeof fsPos[1] === 'number' && Number.isFinite(fsPos[1]) ? fsPos[1] : 0
+        const fsDz = fsPos && typeof fsPos[2] === 'number' && Number.isFinite(fsPos[2]) ? fsPos[2] : 0
+        const fsElev =
+          (typeof fs.elevationY === 'number' ? fs.elevationY : req.elevationY - fsDy) + fsDy
+        const elevDiff = Math.abs(fsElev - req.elevationY)
         if (elevDiff > 0.75) return false
-        const fsStart = (fs.start as Vec2 | undefined) ?? [0, 0]
-        const fsEnd = (fs.end as Vec2 | undefined) ?? fsStart
+        const rawFsStart = (fs.start as Vec2 | undefined) ?? [0, 0]
+        const rawFsEnd = (fs.end as Vec2 | undefined) ?? rawFsStart
+        const fsStart: Vec2 = [rawFsStart[0] + fsDx, rawFsStart[1] + fsDz]
+        const fsEnd: Vec2 = [rawFsEnd[0] + fsDx, rawFsEnd[1] + fsDz]
         const distToSeg = distancePointToSegment2D(reqMid[0], reqMid[1], fsStart[0], fsStart[1], fsEnd[0], fsEnd[1])
         if (!Number.isFinite(distToSeg)) return false
         if (req.hostWallId && fs.hostWallId) {
@@ -578,11 +613,7 @@ export function auditStructuralScene(
   }
 
   // 5. Continuous gravity & uplift load-path + IRC R602.10 Braced Wall Lines
-  const lpDesign: Partial<StructuralDesignParams> =
-    designOverride?.storiesAbove !== undefined
-      ? design
-      : { ...design, storiesAbove: undefined }
-  const lp = traceStructuralLoadPaths({ nodes, design: lpDesign })
+  const lp = traceStructuralLoadPaths({ nodes, design: designOverride })
   for (const link of lp.gravityLinks) {
     if (!link.continuous || link.issue) {
       push({

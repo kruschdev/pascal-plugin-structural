@@ -63,6 +63,9 @@ export const structuralAssemblyParametrics: ParametricDescriptor<StructuralAssem
         derived.joistDepthIn = next.floorSystem === 'dimensional' ? 9.25 : 11.875
       }
     }
+    if (patch.species !== undefined) {
+      derived.designParams = { ...next.designParams, species: next.species }
+    }
     return derived
   },
 }
@@ -78,7 +81,7 @@ export const structuralBeamParametrics: ParametricDescriptor<StructuralBeamNode>
         { key: 'mountStyle', kind: 'enum', options: ['flush', 'dropped'], display: 'segmented' },
         { key: 'elevationY', kind: 'number', label: 'Centerline Elev Y', unit: 'm', min: -4, max: 12, step: 0.05 },
         { key: 'plyCount', kind: 'number', min: 1, max: 4, step: 1 },
-        { key: 'widthIn', kind: 'number', unit: 'in', min: 1.5, max: 12, step: 0.25 },
+        { key: 'widthIn', kind: 'number', unit: 'in', min: 1.5, max: 16, step: 0.25 },
         { key: 'depthIn', kind: 'number', unit: 'in', min: 3.5, max: 28, step: 0.125 },
       ],
     },
@@ -89,7 +92,7 @@ export const structuralBeamParametrics: ParametricDescriptor<StructuralBeamNode>
         { key: 'liveLoadPsf', kind: 'number', unit: 'psf', min: 10, max: 150, step: 5 },
         { key: 'deadLoadPsf', kind: 'number', unit: 'psf', min: 5, max: 50, step: 2 },
         { key: 'snowLoadPsf', kind: 'number', unit: 'psf', min: 0, max: 200, step: 5 },
-        { key: 'bearingLengthIn', kind: 'number', unit: 'in', min: 1.5, max: 12, step: 0.5 },
+        { key: 'bearingLengthIn', kind: 'number', unit: 'in', min: 1.5, max: 36, step: 0.5 },
         { key: 'jackStudsEachEnd', kind: 'number', min: 1, max: 4, step: 1 },
       ],
     },
@@ -189,6 +192,7 @@ export const structuralFirestopParametrics: ParametricDescriptor<StructuralFires
       fields: [
         { key: 'firestopKind', kind: 'enum', options: [...FirestopKindEnum.options] },
         { key: 'material', kind: 'enum', options: [...FirestopMaterialEnum.options] },
+        { key: 'quantity', kind: 'number', min: 1, max: 500, step: 1 },
         { key: 'elevationY', kind: 'number', unit: 'm', min: -4, max: 12, step: 0.05 },
         { key: 'heightM', kind: 'number', unit: 'm', min: 0.03, max: 4, step: 0.05 },
         { key: 'thicknessM', kind: 'number', unit: 'm', min: 0.01, max: 1, step: 0.01 },

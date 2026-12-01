@@ -920,17 +920,17 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
 ]
 
 export function getConnectorBySku(sku: string): ConnectorCatalogEntry | undefined {
-  return CONNECTOR_CATALOG.find((c) => c.sku === sku)
+  if (typeof sku !== 'string') return undefined
+  const upper = sku.trim().toUpperCase()
+  if (!upper) return undefined
+  return CONNECTOR_CATALOG.find((c) => c.sku.toUpperCase() === upper)
 }
 
 /**
  * Resolve the catalog entry for a structural connector node using case-insensitive SKU matching.
  */
 function lookupConnectorCatalogForNode(node: SceneNodeLike): ConnectorCatalogEntry | undefined {
-  const sku = typeof node.sku === 'string' ? node.sku.trim() : ''
-  if (!sku) return undefined
-  const upper = sku.toUpperCase()
-  return CONNECTOR_CATALOG.find((c) => c.sku.toUpperCase() === upper)
+  return typeof node.sku === 'string' ? getConnectorBySku(node.sku) : undefined
 }
 
 /**
@@ -1261,6 +1261,44 @@ export function sameLevelOrUnscoped(levelA: string | null, levelB: string | null
 /** Sort key for ordering sibling building levels from lowest to highest story. */
 export function levelSortOrder(level: SceneNodeLike): number {
   return kernelLevelSortOrder(level as KernelSceneNodeLike)
+}
+
+/**
+ * Deterministically sort `structural:assembly` nodes from lowest walled story first
+ * by `levelSortOrder`, with stable ID tie-breaking so map insertion order never shifts defaults.
+ */
+export function sortAssembliesByLevel(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  assemblies: readonly SceneNodeLike[],
+): SceneNodeLike[] {
+  if (assemblies.length <= 1) return [...assemblies]
+  const allVals = Object.values(nodes)
+  const levelWalledCache = new Map<string, boolean>()
+  const isWalled = (lvlId: string | null): boolean => {
+    if (!lvlId) return true
+    const cached = levelWalledCache.get(lvlId)
+    if (cached !== undefined) return cached
+    const hasWall = allVals.some(
+      (n) => n.type === 'wall' && n.visible !== false && belongsToLevel(nodes, n, lvlId),
+    )
+    levelWalledCache.set(lvlId, hasWall)
+    return hasWall
+  }
+  const orderOf = (asm: SceneNodeLike): { walledRank: number; sortOrder: number } => {
+    const lvlId = resolveNodeLevelId(nodes, asm)
+    const lvlNode = lvlId ? nodes[lvlId] : undefined
+    return {
+      walledRank: isWalled(lvlId) ? 0 : 1,
+      sortOrder: lvlNode ? levelSortOrder(lvlNode) : 0,
+    }
+  }
+  return [...assemblies].sort((a, b) => {
+    const oa = orderOf(a)
+    const ob = orderOf(b)
+    if (oa.walledRank !== ob.walledRank) return oa.walledRank - ob.walledRank
+    if (oa.sortOrder !== ob.sortOrder) return oa.sortOrder - ob.sortOrder
+    return a.id.localeCompare(b.id)
+  })
 }
 
 /**
