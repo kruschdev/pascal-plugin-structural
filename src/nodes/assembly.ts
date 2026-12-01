@@ -102,7 +102,7 @@ export const StructuralAssemblyNode = BaseNode.extend({
   studSize: StudSizeEnum.default('2x6'),
   studSpacingIn: StudSpacingInEnum.default(16),
   floorSystem: FloorSystemEnum.default('tji-ijoist'),
-  joistDepthIn: z.number().min(5.5).max(24).default(11.875),
+  joistDepthIn: z.number().min(3.5).max(24).default(11.875),
   roofSystem: RoofSystemEnum.default('stick-rafter'),
   designParams: DesignParamsSchema.default(DEFAULT_DESIGN_PARAMS),
   wallOverrides: z.record(z.string(), WallOverrideRuleSchema).default({}),
@@ -223,7 +223,7 @@ export const structuralAssemblyRenderDefinition: NodeDefinition<typeof Structura
   floorplan: buildStructuralAssemblyFloorplan,
   presentation: {
     label: 'Structural Assembly',
-    description: 'Per-level IRC/NDS multi-species wall, floor (dimensional/TJI/truss), and roof framing assembly.',
+    description: 'Per-level IRC/NDS multi-species wall, floor (dimensional/TJI/truss/slab-on-grade), and roof framing assembly.',
     icon: { kind: 'iconify', name: 'lucide:blocks' },
     paletteSection: 'structure',
   },

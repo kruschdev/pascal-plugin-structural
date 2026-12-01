@@ -30,6 +30,7 @@ import {
   FIRESTOP_RULES,
   type FirestopKind,
   type FirestopMaterial,
+  type FloorSystemKind,
   INCHES_TO_METERS,
   METERS_TO_FEET,
   type SceneNodeLike,
@@ -494,8 +495,8 @@ export function auditStructuralScene(
         }
       }
     }
-    const floorSys =
-      (lvlAsm?.floorSystem as 'dimensional' | 'tji-ijoist' | 'open-web-truss' | 'slab-on-grade' | undefined) ?? 'dimensional'
+    const floorSys: FloorSystemKind =
+      (lvlAsm?.floorSystem as FloorSystemKind | undefined) ?? 'dimensional'
     const hasRoofNode = Object.values(scopeNodes).some(
       (n) => (n.type === 'roof' || n.type === 'roof-segment') && belongsToLevel(scopeNodes, n, lvlId),
     )

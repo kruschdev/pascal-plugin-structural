@@ -7,6 +7,7 @@ import {
   type CanonicalWall,
   type SceneNodeLike as KernelSceneNodeLike,
   compileBuildingAnatomy,
+  findImmediateLowerWalledLevel,
 } from '@kruschdev/pascal-mep-kernel'
 import { extractWallOpenings, normalizeCanonicalWallOpenings, resolveWallHeightM } from './openings'
 import {
@@ -573,9 +574,17 @@ export function traceStructuralLoadPaths(params: {
         continue
       }
 
-      // Check if beam end bears on a wall on the same level
+      // Check if beam end bears on a wall on the same level (or on the immediate lower walled level
+      // for upper-story floor girders whose ends bear directly on a stepped lower-story bearing wall)
+      const lowerGirderWallLvlId =
+        role === 'floor-girder' && beamLvl
+          ? findImmediateLowerWalledLevel(params.nodes as Readonly<Record<string, KernelSceneNodeLike>>, beamLvl)?.id ?? null
+          : null
       const wall = walls.find((w) => {
-        if (!sameLevelOrUnscoped(beamLvl, resolveNodeLevelId(params.nodes, w))) return false
+        const wLvl = resolveNodeLevelId(params.nodes, w)
+        if (!sameLevelOrUnscoped(beamLvl, wLvl) && !(lowerGirderWallLvlId && wLvl === lowerGirderWallLvlId)) {
+          return false
+        }
         const ws = w.start!
         const we = w.end!
         const len = Math.hypot(we[0] - ws[0], we[1] - ws[1])

@@ -17,6 +17,7 @@ import {
   FIRESTOP_RULES,
   type FirestopKind,
   type FirestopMaterial,
+  type FloorSystemKind,
   INCHES_TO_METERS,
   METERS_TO_FEET,
   type SceneNodeLike,
@@ -86,13 +87,15 @@ function polygonBounds(poly: ReadonlyArray<Vec2>): { minX: number; maxX: number;
 }
 
 const OUTDOOR_DRAFTSTOP_SLAB_RE =
-  /\b(pool|swimming|piscine|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving|turf|grass|landscape|ground)\b/i
+  /\b(pool|swimming|piscine|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving|turf|grass|landscape|ground|canopy|awning|overhang|trellis|pergola)\b/i
 
-function isOutdoorLandscapeSlab(slab: SceneNodeLike): boolean {
+function isOutdoorLandscapeSlab(slab: SceneNodeLike, levelId: string | null, baseWallElev: number, avgWallH: number): boolean {
   const name = typeof slab.name === 'string' ? slab.name : ''
   if (name && OUTDOOR_DRAFTSTOP_SLAB_RE.test(name)) return true
   const thickness = typeof slab.thickness === 'number' ? slab.thickness : undefined
   if (thickness !== undefined && Number.isFinite(thickness) && thickness < 0.08) return true
+  const slabElev = typeof slab.elevation === 'number' && Number.isFinite(slab.elevation) ? slab.elevation : 0
+  if (levelId !== null && avgWallH > 1.2 && slabElev >= baseWallElev + Math.max(1.2, avgWallH - 0.35)) return true
   return false
 }
 
@@ -102,7 +105,7 @@ function isOutdoorLandscapeSlab(slab: SceneNodeLike): boolean {
 export function deriveRequiredFirestops(params: {
   nodes: Readonly<Record<string, SceneNodeLike>>
   levelId: string | null
-  floorSystem?: 'dimensional' | 'tji-ijoist' | 'open-web-truss' | 'slab-on-grade'
+  floorSystem?: FloorSystemKind
   hasAttic?: boolean
 }): DerivedFirestopSpec[] {
   const { nodes, levelId, floorSystem = 'dimensional', hasAttic = false } = params
@@ -112,7 +115,16 @@ export function deriveRequiredFirestops(params: {
 
   const walls = all.filter((n) => n.type === 'wall' && Array.isArray(n.start) && Array.isArray(n.end))
   const slabs = all.filter((n) => n.type === 'slab' && Array.isArray(n.polygon) && n.polygon.length >= 3)
-  const interiorSlabs = slabs.filter((s) => !isOutdoorLandscapeSlab(s))
+  let baseWallElev = Number.POSITIVE_INFINITY
+  let wallHSum = 0
+  for (const w of walls) {
+    const e = typeof w.elevation === 'number' && Number.isFinite(w.elevation) ? w.elevation : 0
+    if (e < baseWallElev) baseWallElev = e
+    wallHSum += resolveWallHeightM(nodes, w, 2.55)
+  }
+  if (!Number.isFinite(baseWallElev)) baseWallElev = 0
+  const avgWallH = walls.length > 0 ? wallHSum / walls.length : 0
+  const interiorSlabs = slabs.filter((s) => !isOutdoorLandscapeSlab(s, levelId, baseWallElev, avgWallH))
   const stairs = all.filter((n) => n.type === 'stair' || n.type === 'stairs')
   const zones = all.filter((n) => n.type === 'zone' || n.type === 'room')
 

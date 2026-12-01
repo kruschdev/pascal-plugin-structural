@@ -34,13 +34,14 @@ export const structuralAssemblyParametrics: ParametricDescriptor<StructuralAssem
     {
       label: 'Dimensions & X-Ray',
       fields: [
-        { key: 'joistDepthIn', kind: 'number', unit: 'in', min: 5.5, max: 24, step: 0.125 },
+        { key: 'joistDepthIn', kind: 'number', unit: 'in', min: 3.5, max: 24, step: 0.125 },
         { key: 'wallHeightM', kind: 'number', unit: 'm', min: 1.5, max: 8, step: 0.05 },
         { key: 'xrayOpacity', kind: 'number', min: 0, max: 1, step: 0.05 },
       ],
     },
   ],
   derive: (next, patch, previous) => {
+    const derived: Partial<StructuralAssemblyNode> = {}
     if (patch.studSpacingIn !== undefined) {
       const val = next.studSpacingIn
       let snapped: 12 | 16 | 24
@@ -53,9 +54,16 @@ export const structuralAssemblyParametrics: ParametricDescriptor<StructuralAssem
       } else {
         snapped = val <= 14 ? 12 : val <= 20 ? 16 : 24
       }
-      if (snapped !== val) return { studSpacingIn: snapped }
+      if (snapped !== val) derived.studSpacingIn = snapped
     }
-    return {}
+    if (patch.floorSystem !== undefined && patch.joistDepthIn === undefined) {
+      if (next.floorSystem === 'slab-on-grade') {
+        derived.joistDepthIn = 4
+      } else if (next.joistDepthIn < 5.5) {
+        derived.joistDepthIn = next.floorSystem === 'dimensional' ? 9.25 : 11.875
+      }
+    }
+    return derived
   },
 }
 

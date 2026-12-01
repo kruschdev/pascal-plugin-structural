@@ -13,6 +13,7 @@ import {
   type SceneNodeLike as KernelSceneNodeLike,
   classifyOpeningKind as kernelClassifyOpeningKind,
   clusterLevelFootprints as kernelClusterLevelFootprints,
+  extractBoundedWallFaces,
   extractCanonicalWallOpenings,
   extractCanonicalWalls,
   isOutdoorOrUnwalledSlab,
@@ -66,19 +67,21 @@ function excludeOutdoorLevelSlabs(
   const avgWallH = hSum / levelWalls.length
 
   const excludedSlabIds = new Set<string>()
-  // First pass: check explicit outdoor/canopy slabs (name, outdoor zone, or ceiling-height canopy)
-  // AND check whether at least one slab on this level is enclosed by a closed wall loop (>= 4 walls).
+  // Detect closed wall shell directly via planar bounded faces (works even if a walled building
+  // has no interior slab node) or via any enclosed slab on a >= 4-wall level.
   const hasClosedBuildingShell =
     levelWalls.length >= 4 &&
-    levelSlabs.some(
-      (slab) => !isOutdoorOrUnwalledSlab(slab as KernelSceneNodeLike, canonicalWalls, outdoorZonePolys, baseWallElev),
-    )
+    (extractBoundedWallFaces(canonicalWalls).faces.length > 0 ||
+      levelSlabs.some(
+        (slab) => !isOutdoorOrUnwalledSlab(slab as KernelSceneNodeLike, canonicalWalls, outdoorZonePolys, baseWallElev),
+      ))
 
   for (const slab of levelSlabs) {
     const slabElev = typeof slab.elevation === 'number' && Number.isFinite(slab.elevation) ? slab.elevation : 0
     const rawLabel = `${String(slab.name ?? '')} ${String(slab.category ?? '')} ${String(slab.role ?? '')} ${String(slab.material ?? '')}`
     const isCanopy =
-      CANOPY_OR_OUTDOOR_SLAB_RE.test(rawLabel) || slabElev >= baseWallElev + Math.max(1.2, avgWallH - 0.35)
+      CANOPY_OR_OUTDOOR_SLAB_RE.test(rawLabel) ||
+      (levelId !== null && slabElev >= baseWallElev + Math.max(1.2, avgWallH - 0.35))
     const isNamedOrZoneOutdoor = isOutdoorOrUnwalledSlab(
       slab as KernelSceneNodeLike,
       hasClosedBuildingShell ? canonicalWalls : [],
@@ -233,7 +236,7 @@ export function clusterLevelFootprints(
     gapToleranceM,
   )
   if (clusters.length === 0) {
-    const b = computeLevelBounds(enclosedNodes, levelId)
+    const b = computeLevelBoundsFromNodes(enclosedNodes, levelId)
     return [
       {
         minX: b.minX,
@@ -259,15 +262,10 @@ export function clusterLevelFootprints(
   }))
 }
 
-/**
- * Compute world-space XZ bounds, average wall height, and base elevation of a level
- * from its visible walls and slabs in a single O(N) pass.
- */
-export function computeLevelBounds(
-  nodes: Readonly<Record<string, SceneNodeLike>>,
+function computeLevelBoundsFromNodes(
+  enclosedNodes: Readonly<Record<string, SceneNodeLike>>,
   levelId: string | null,
 ): { minX: number; maxX: number; minZ: number; maxZ: number; avgWallHeightM: number; baseElevationM: number } {
-  const enclosedNodes = excludeOutdoorLevelSlabs(nodes, levelId)
   let minX = Number.POSITIVE_INFINITY
   let maxX = Number.NEGATIVE_INFINITY
   let minZ = Number.POSITIVE_INFINITY
@@ -295,7 +293,7 @@ export function computeLevelBounds(
         if (sz > maxZ) maxZ = sz
         if (ez > maxZ) maxZ = ez
       }
-      hSum += resolveWallHeightM(nodes, n, 2.55)
+      hSum += resolveWallHeightM(enclosedNodes, n, 2.55)
       hCount += 1
       const e = typeof n.elevation === 'number' && Number.isFinite(n.elevation) ? n.elevation : 0
       if (e < minElev) minElev = e
@@ -328,4 +326,15 @@ export function computeLevelBounds(
     avgWallHeightM: hCount > 0 ? hSum / hCount : 2.55,
     baseElevationM: Number.isFinite(minElev) ? minElev : 0,
   }
+}
+
+/**
+ * Compute world-space XZ bounds, average wall height, and base elevation of a level
+ * from its visible walls and enclosed slabs in a single O(N) pass.
+ */
+export function computeLevelBounds(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  levelId: string | null,
+): { minX: number; maxX: number; minZ: number; maxZ: number; avgWallHeightM: number; baseElevationM: number } {
+  return computeLevelBoundsFromNodes(excludeOutdoorLevelSlabs(nodes, levelId), levelId)
 }

@@ -303,7 +303,7 @@ function resolveCanonicalRoofFrame(seg: ExtractedRoofSegment): CanonicalRoofFram
 type Vec3Tuple = [number, number, number]
 
 const OUTDOOR_SLAB_RE =
-  /\b(pool|swimming|piscine|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving)\b/i
+  /\b(pool|swimming|piscine|patio|deck|porch|terrace|balcony|yard|garden|lanai|courtyard|driveway|walkway|sidewalk|step|steps|stair|stairs|landing|apron|stoop|exterior|outdoor|lawn|plaza|paving|canopy|awning|overhang|trellis|pergola)\b/i
 
 function toCanonicalWallSeg(
   id: string,
@@ -815,10 +815,12 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
   const joistDepthIn =
     typeof assembly.joistDepthIn === 'number' &&
     Number.isFinite(assembly.joistDepthIn) &&
-    assembly.joistDepthIn >= 5.5 &&
+    assembly.joistDepthIn >= 3.5 &&
     assembly.joistDepthIn <= 36
       ? assembly.joistDepthIn
-      : 11.875
+      : floorSystem === 'slab-on-grade'
+        ? 4
+        : 11.875
   const vis = (assembly.visibleSystems as Record<string, boolean> | undefined) ?? {}
   const showWalls = vis.walls !== false
   const showFloor = vis.floor !== false
@@ -898,9 +900,13 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
     if (OUTDOOR_SLAB_RE.test(String(z.name ?? ''))) outdoorZonePolys.push(poly)
     else indoorZonePolys.push(poly)
   }
-  const interiorSlabs = slabs.filter(
-    (s) => s.visible !== false && !isOutdoorOrUnwalledSlab(s, visibleWallSegs, outdoorZonePolys, baseWallElev),
-  )
+  const interiorSlabs = slabs.filter((s) => {
+    if (s.visible === false) return false
+    const slabElev = typeof s.elevation === 'number' && Number.isFinite(s.elevation) ? s.elevation : 0
+    if (levelId !== null && slabElev >= baseWallElev + Math.max(1.2, defaultWallHeightM - 0.35)) return false
+    if (OUTDOOR_SLAB_RE.test(String(s.name ?? ''))) return false
+    return !isOutdoorOrUnwalledSlab(s, visibleWallSegs, outdoorZonePolys, baseWallElev)
+  })
 
   const boxes: MemberBox[] = []
 
@@ -957,7 +963,8 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
       canonicalWallsById.set(cw.id, cw)
     }
   }
-  const fdnTopOffset = showFloor ? jDepthM + 0.02 : 0.02
+  const hasFramedFloor = showFloor && floorSystem !== 'slab-on-grade'
+  const fdnTopOffset = hasFramedFloor ? jDepthM + 0.02 : 0.02
   const emitFoundation = showFoundation && isLowestWalledLevelInBuilding(nodes, levelId)
   for (const wall of walls) {
     const rawOv = wallOverrides[wall.id]
@@ -1229,7 +1236,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
   // ============================================================================
   // 2. FLOOR FRAMING SYSTEM (TJI I-JOISTS / WARREN OPEN-WEB TRUSSES / DIMENSIONAL)
   // ============================================================================
-  if (showFloor && floorSystem !== 'slab-on-grade') {
+  if (hasFramedFloor) {
     type FloorRegion = {
       poly: ReadonlyArray<Vec2>
       minX: number

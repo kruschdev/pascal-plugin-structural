@@ -219,7 +219,7 @@ export const structuralAgentTools: PluginAgentTools = {
       name: 'structural_size_member',
       title: 'Size structural beam, floor, roof, column, or hardware',
       description:
-        'Pure IRC/AWC/NDS calculator for sizing a beam/header (built-up, LVL, PSL, LSL, Glulam, Flitch, Steel W), floor system (dimensional, TJI I-joist, open-web truss), roof system (stick rafter or prefab truss), column/footing, or hurricane tie/hold-down SKU without mutating the scene.',
+        'Pure IRC/AWC/NDS calculator for sizing a beam/header (built-up, LVL, PSL, LSL, Glulam, Flitch, Steel W), floor system (dimensional, TJI I-joist, open-web truss, slab-on-grade), roof system (stick rafter or prefab truss), column/footing, or hurricane tie/hold-down SKU without mutating the scene.',
       runsIn: 'operation',
       input: {
         memberKind: z.enum(['beam', 'floor', 'roof', 'column', 'hurricane-tie', 'hold-down']),

@@ -11,6 +11,7 @@ import {
   type CanonicalWall,
   type SceneNodeLike as KernelSceneNodeLike,
   compileBuildingAnatomy,
+  findImmediateLowerWalledLevel,
 } from '@kruschdev/pascal-mep-kernel'
 import { deriveRequiredFirestops } from './fireblocking'
 import { evaluateBracedWallLines } from './load-path'
@@ -334,7 +335,8 @@ export function autopopulateStructuralScene(
 
   // 3. Persist Primary Level Structural Assembly Node (`structural:assembly`)
   const assemblyId = nextId('strasm')
-  createdNodes.push({
+  let finalFloorSystemSummary = floorSizing.memberLabel
+  const assemblyNode: SceneNodeLike = {
     id: assemblyId,
     type: 'structural:assembly',
     name: `Structural Framing Assembly (${design.species.toUpperCase()} / ${floorSystem})`,
@@ -361,7 +363,8 @@ export function autopopulateStructuralScene(
       firestop: includeFireblocking,
       foundation: includeFoundation,
     },
-  })
+  }
+  createdNodes.push(assemblyNode)
 
   const emitConnector = (params: {
     sku: string
@@ -497,28 +500,15 @@ export function autopopulateStructuralScene(
   }
 
   // 5. Floor Girders + Stacked Columns + Post Caps + Post Bases + Joist Hangers (per connected cluster!)
-  // Inspect the immediate lower walled level (if any) in the same building so upper-story girders align
-  // with interior bearing walls below, span exact lower-story clear height, and seat on IRC R403.1 pad
-  // footings whenever the lower story is a concrete slab-on-grade without basement columns.
+  // Inspect the immediate lower walled level (if any) in the same building via kernel helper so upper-story
+  // girders align with interior bearing walls below, span exact lower-story clear height, and seat on
+  // IRC R403.1 pad footings whenever the lower story is a concrete slab-on-grade without basement columns.
   const lowerLevelInfo = (() => {
     if (!levelId) return { walls: [] as SceneNodeLike[], storyHeightM: 0, isSlabOnGrade: false }
-    const curLvl = nodes[levelId]
-    if (!curLvl || curLvl.type !== 'level') {
-      return { walls: [] as SceneNodeLike[], storyHeightM: 0, isSlabOnGrade: false }
-    }
-    const curOrder = levelSortOrder(curLvl)
-    const curBldg = typeof curLvl.parentId === 'string' ? curLvl.parentId : null
-    const lowerLevels = Object.values(nodes)
-      .filter((n) => {
-        if (n.type !== 'level' || n.id === levelId) return false
-        if (curBldg && typeof n.parentId === 'string' && n.parentId !== curBldg) return false
-        if (levelSortOrder(n) >= curOrder) return false
-        return Object.values(nodes).some(
-          (c) => c.type === 'wall' && c.visible !== false && belongsToLevel(nodes, c, n.id),
-        )
-      })
-      .sort((a, b) => levelSortOrder(b) - levelSortOrder(a))
-    const lowerLvl = lowerLevels[0]
+    const lowerLvl = findImmediateLowerWalledLevel(
+      nodes as Readonly<Record<string, KernelSceneNodeLike>>,
+      levelId,
+    ) as SceneNodeLike | null
     if (!lowerLvl) return { walls: [] as SceneNodeLike[], storyHeightM: 0, isSlabOnGrade: false }
     const lowerNodes = Object.values(nodes).filter((n) => belongsToLevel(nodes, n, lowerLvl.id))
     const lowerWalls = lowerNodes.filter(
@@ -568,11 +558,13 @@ export function autopopulateStructuralScene(
     const runsAlongX = cluster.maxX - cluster.minX >= cluster.maxZ - cluster.minZ
     const spanMin = runsAlongX ? cluster.minZ : cluster.minX
     const spanMax = runsAlongX ? cluster.maxZ : cluster.maxX
+    const alongMin = runsAlongX ? cluster.minX : cluster.minZ
+    const alongMax = runsAlongX ? cluster.maxX : cluster.maxZ
     const girderMaxSpanLimitFt = Math.max(cFloorSizing.maxAllowableSpanFt, maxAllowedFloorSpanFt)
 
-    // Collect interior walls parallel to the girder axis (current level + immediate lower level)
-    // so floor girders snap onto real architectural interior bearing walls rather than cutting open rooms.
-    const parallelWallBuckets: Array<{ coord: number; weightedLen: number }> = []
+    // Collect interior walls parallel to the girder axis within THIS cluster's along-axis footprint
+    // (lower bearing walls registered first with weighted centroid so upper partitions never pull girders off bearing walls).
+    const parallelWallBuckets: Array<{ coord: number; weightedLen: number; weightedCoordSum: number }> = []
     const registerParallelWall = (w: SceneNodeLike, weight: number) => {
       if (!Array.isArray(w.start) || !Array.isArray(w.end)) return
       const dx = w.end[0] - w.start[0]
@@ -581,23 +573,29 @@ export function autopopulateStructuralScene(
       if (len < 1.2) return
       const isParallel = runsAlongX ? Math.abs(dz) < 0.12 && Math.abs(dx) >= 1.2 : Math.abs(dx) < 0.12 && Math.abs(dz) >= 1.2
       if (!isParallel) return
+      const wAlongMin = runsAlongX ? Math.min(w.start[0], w.end[0]) : Math.min(w.start[1], w.end[1])
+      const wAlongMax = runsAlongX ? Math.max(w.start[0], w.end[0]) : Math.max(w.start[1], w.end[1])
+      if (wAlongMax < alongMin - 0.35 || wAlongMin > alongMax + 0.35) return
       const coord = runsAlongX ? (w.start[1] + w.end[1]) / 2 : (w.start[0] + w.end[0]) / 2
       if (coord <= spanMin + 0.45 || coord >= spanMax - 0.45) return
       const existing = parallelWallBuckets.find((b) => Math.abs(b.coord - coord) <= 0.16)
       if (existing) {
         existing.weightedLen += len * weight
+        existing.weightedCoordSum += coord * len * weight
+        existing.coord = existing.weightedCoordSum / existing.weightedLen
       } else {
-        parallelWallBuckets.push({ coord, weightedLen: len * weight })
+        parallelWallBuckets.push({ coord, weightedLen: len * weight, weightedCoordSum: coord * len * weight })
       }
     }
-    for (const w of walls) registerParallelWall(w, 1.0)
     for (const lw of lowerLevelInfo.walls) registerParallelWall(lw, 1.5)
+    for (const w of walls) registerParallelWall(w, 1.0)
 
     for (let g = 1; g <= cFloorSizing.girderLinesNeeded; g++) {
       girderSeq += 1
       const frac = g / (cFloorSizing.girderLinesNeeded + 1)
       const rawCoord = spanMin + (spanMax - spanMin) * frac
       let girderCoord = rawCoord
+      let activeJoistHangerSku = cFloorSizing.joistHangerSku
       if (cFloorSizing.girderLinesNeeded === 1 && parallelWallBuckets.length > 0) {
         const snapCandidates = parallelWallBuckets
           .filter((b) => {
@@ -608,28 +606,44 @@ export function autopopulateStructuralScene(
           })
           .sort((a, b) => b.weightedLen - a.weightedLen)
         if (snapCandidates[0]) {
-          girderCoord = snapCandidates[0].coord
+          girderCoord = Number(snapCandidates[0].coord.toFixed(4))
+          const maxSideFt = Math.max(
+            (girderCoord - spanMin) * METERS_TO_FEET,
+            (spanMax - girderCoord) * METERS_TO_FEET,
+          )
+          // Re-size joists/hangers/assembly depth whenever asymmetric wall-snapping exceeds initial symmetric joist rating
+          if (maxSideFt > cFloorSizing.maxAllowableSpanFt) {
+            const snappedSizing = sizeFloorSystem({
+              clearSpanFt: maxSideFt,
+              crossLengthFt: cLongFt,
+              system: floorSystem,
+              species: design.species,
+              spacingIn: studSpacingIn,
+              liveLoadPsf: design.floorLiveLoadPsf,
+              deadLoadPsf: design.floorDeadLoadPsf,
+            })
+            if (snappedSizing.girderLinesNeeded === 0) {
+              activeJoistHangerSku = snappedSizing.joistHangerSku
+              const curDepth = typeof assemblyNode.joistDepthIn === 'number' ? assemblyNode.joistDepthIn : 0
+              if (snappedSizing.depthIn >= curDepth) {
+                assemblyNode.joistDepthIn = snappedSizing.depthIn
+                finalFloorSystemSummary = snappedSizing.memberLabel
+              }
+            }
+          }
         }
       }
-      const girderTribFt =
-        cFloorSizing.girderLinesNeeded === 1
-          ? Number(
-              Math.max(
-                cFloorSizing.effectiveSpanFt,
-                ((girderCoord - spanMin) * METERS_TO_FEET + (spanMax - girderCoord) * METERS_TO_FEET) / 2,
-              ).toFixed(2),
-            )
-          : cFloorSizing.effectiveSpanFt
+      const girderTribFt = cFloorSizing.effectiveSpanFt
 
       const gStart: Vec2 = runsAlongX ? [cluster.minX, girderCoord] : [girderCoord, cluster.minZ]
       const gEnd: Vec2 = runsAlongX ? [cluster.maxX, girderCoord] : [girderCoord, cluster.maxZ]
       const girderLenM = Math.hypot(gEnd[0] - gStart[0], gEnd[1] - gStart[1])
       const girderLenFt = girderLenM * METERS_TO_FEET
       // Break long floor girders into clear-span bays <= 12 ft supported by intermediate columns,
-      // shifting any column that would land inside a door/window opening on a parallel bearing wall
+      // shifting any column that would land inside a door/window opening bank on a parallel bearing wall
       // to the nearest solid stud jamb so posts never block doorways.
       const postBays = Math.max(1, Math.ceil(girderLenFt / 12))
-      const parallelOpeningIntervals: Array<[number, number]> = []
+      const rawOpeningIntervals: Array<[number, number]> = []
       if (postBays > 1 && girderLenM > 0.5) {
         const gUx = (gEnd[0] - gStart[0]) / girderLenM
         const gUz = (gEnd[1] - gStart[1]) / girderLenM
@@ -658,17 +672,32 @@ export function autopopulateStructuralScene(
             const tA = ((ox1 - gStart[0]) * gUx + (oz1 - gStart[1]) * gUz) / girderLenM
             const tB = ((ox2 - gStart[0]) * gUx + (oz2 - gStart[1]) * gUz) / girderLenM
             const padT = 0.14 / girderLenM
-            parallelOpeningIntervals.push([Math.min(tA, tB) - padT, Math.max(tA, tB) + padT])
+            rawOpeningIntervals.push([Math.min(tA, tB) - padT, Math.max(tA, tB) + padT])
           }
         }
       }
+      // Sort and merge overlapping/adjacent opening intervals so posts step cleanly past multi-door banks
+      const parallelOpeningIntervals: Array<[number, number]> = []
+      if (rawOpeningIntervals.length > 0) {
+        const mergeGapT = 0.08 / Math.max(0.5, girderLenM)
+        rawOpeningIntervals.sort((a, b) => a[0] - b[0])
+        for (const [lo, hi] of rawOpeningIntervals) {
+          const prev = parallelOpeningIntervals[parallelOpeningIntervals.length - 1]
+          if (prev && lo <= prev[1] + mergeGapT) {
+            prev[1] = Math.max(prev[1], hi)
+          } else {
+            parallelOpeningIntervals.push([lo, hi])
+          }
+        }
+      }
+      const minBayFrac = Math.min(0.08, 0.9 / Math.max(1.0, girderLenM))
       const baySplitFracs: number[] = [0]
       for (let p = 1; p < postBays; p++) {
         let t = p / postBays
         const hit = parallelOpeningIntervals.find(([lo, hi]) => t >= lo && t <= hi)
         if (hit) {
-          const minT = (baySplitFracs[baySplitFracs.length - 1] ?? 0) + 0.08
-          const maxT = Math.min(0.95, (p + 0.85) / postBays)
+          const minT = (baySplitFracs[baySplitFracs.length - 1] ?? 0) + minBayFrac
+          const maxT = Math.min(1 - minBayFrac, (p + 0.85) / postBays)
           const candLo = hit[0] - 0.04 / girderLenM
           const candHi = hit[1] + 0.04 / girderLenM
           const loOk = candLo >= minT && !parallelOpeningIntervals.some(([a, b]) => candLo >= a && candLo <= b)
@@ -747,11 +776,11 @@ export function autopopulateStructuralScene(
       // Batch joist hangers on both sides of the flush girder (attached to all bay girder segments)
       const joistsPerSide = Math.max(2, Math.floor((girderLenFt * 12) / cFloorSizing.spacingIn))
       emitConnector({
-        sku: cFloorSizing.joistHangerSku,
+        sku: activeJoistHangerSku,
         position: [(gStart[0] + gEnd[0]) / 2, girderY, (gStart[1] + gEnd[1]) / 2],
         quantity: joistsPerSide * 2,
         attachedNodeIds: [...bayGirderIds, assemblyId],
-        name: `${cFloorSizing.joistHangerSku} Joist Hangers (x${joistsPerSide * 2} along Girder #${girderSeq})`,
+        name: `${activeJoistHangerSku} Joist Hangers (x${joistsPerSide * 2} along Girder #${girderSeq})`,
       })
 
       // Heavy beam hangers at girder pocket ends (attached to first and last bay girder)
@@ -1035,6 +1064,7 @@ export function autopopulateStructuralScene(
         const rightRidgeId = p < ridgeBays ? ridgeBayIds[p] : undefined
         const attachedRidgeIds = [leftRidgeId, rightRidgeId].filter((id): id is string => Boolean(id))
         const lowerCol = includeFoundation ? undefined : findAlignedLowerColumn(pt[0], pt[1], cluster.baseElevationM)
+        const ridgeBearsOnFoundation = includeFoundation || (!lowerCol && lowerLevelInfo.isSlabOnGrade)
 
         createdNodes.push({
           id: colId,
@@ -1049,18 +1079,18 @@ export function autopopulateStructuralScene(
           depthIn: postSizing.entry.depthIn,
           axialLoadLbs: postAxialLbs,
           transfersFromNodeId: attachedRidgeIds[0],
-          transfersToNodeId: includeFoundation ? `footing_${colId}` : lowerCol?.id,
+          transfersToNodeId: ridgeBearsOnFoundation ? `footing_${colId}` : lowerCol?.id,
           hasSquashBlocks: floorSystem === 'tji-ijoist',
-          footingWidthIn: includeFoundation ? postSizing.footingWidthIn : 0,
-          footingDepthIn: includeFoundation ? postSizing.footingDepthIn : 0,
-          footingRebar: includeFoundation ? postSizing.footingRebar : 'Transfers to lower story',
+          footingWidthIn: ridgeBearsOnFoundation ? postSizing.footingWidthIn : 0,
+          footingDepthIn: ridgeBearsOnFoundation ? postSizing.footingDepthIn : 0,
+          footingRebar: ridgeBearsOnFoundation ? postSizing.footingRebar : 'Transfers to lower story',
         })
         emitConnector({
           sku: postSizing.recommendedCapSku,
           position: [pt[0], cluster.baseElevationM + postHeightM, pt[1]],
           attachedNodeIds: [colId, ...attachedRidgeIds],
         })
-        if (includeFoundation) {
+        if (ridgeBearsOnFoundation) {
           emitConnector({
             sku: postSizing.recommendedBaseSku,
             position: [pt[0], cluster.baseElevationM, pt[1]],
@@ -1283,7 +1313,7 @@ export function autopopulateStructuralScene(
       columns: createdNodes.filter((n) => n.type === 'structural:column').length,
       connectors: createdNodes.filter((n) => n.type === 'structural:connector').length,
       firestops: createdNodes.filter((n) => n.type === 'structural:firestop').length,
-      floorSystemSummary: floorSizing.memberLabel,
+      floorSystemSummary: finalFloorSystemSummary,
       roofSystemSummary: roofSizing.memberLabel,
       wetWallUpgrades,
     },
