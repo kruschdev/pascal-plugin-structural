@@ -764,6 +764,7 @@ export default function StructuralHostPanel() {
               <option value="dimensional">Dimensional</option>
               <option value="tji-ijoist">TJI I-Joist</option>
               <option value="open-web-truss">Open-Web Truss</option>
+              <option value="slab-on-grade">Slab-on-Grade (Concrete)</option>
             </select>
           </label>
 

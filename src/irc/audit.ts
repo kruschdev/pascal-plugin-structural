@@ -495,7 +495,7 @@ export function auditStructuralScene(
       }
     }
     const floorSys =
-      (lvlAsm?.floorSystem as 'dimensional' | 'tji-ijoist' | 'open-web-truss' | undefined) ?? 'dimensional'
+      (lvlAsm?.floorSystem as 'dimensional' | 'tji-ijoist' | 'open-web-truss' | 'slab-on-grade' | undefined) ?? 'dimensional'
     const hasRoofNode = Object.values(scopeNodes).some(
       (n) => (n.type === 'roof' || n.type === 'roof-segment') && belongsToLevel(scopeNodes, n, lvlId),
     )

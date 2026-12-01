@@ -14,9 +14,89 @@ import {
   classifyOpeningKind as kernelClassifyOpeningKind,
   clusterLevelFootprints as kernelClusterLevelFootprints,
   extractCanonicalWallOpenings,
+  extractCanonicalWalls,
+  isOutdoorOrUnwalledSlab,
   resolveWallHeightM as kernelResolveWallHeightM,
 } from '@kruschdev/pascal-mep-kernel'
 import { type SceneNodeLike, belongsToLevel } from './tables'
+
+const CANOPY_OR_OUTDOOR_SLAB_RE = /\b(canopy|awning|overhang|trellis|pergola)\b/i
+const OUTDOOR_ZONE_NAME_RE =
+  /\b(exterior|outdoor|pool|patio|deck|porch|balcony|terrace|yard|garden|lanai|courtyard|driveway|walkway|lawn|plaza)\b/i
+
+/**
+ * Return a filtered scene view omitting outdoor/unwalled site slabs (patios, walkways, decks,
+ * balconies, pools) and elevated porch canopies when the level has enclosing walls (`>= 3`),
+ * so structural girders, columns, and ridge beams stay strictly within the enclosed building.
+ */
+function excludeOutdoorLevelSlabs(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  levelId: string | null,
+): Readonly<Record<string, SceneNodeLike>> {
+  const levelWalls: SceneNodeLike[] = []
+  const levelSlabs: SceneNodeLike[] = []
+  const outdoorZonePolys: Array<ReadonlyArray<readonly [number, number]>> = []
+
+  for (const n of Object.values(nodes)) {
+    if (n.visible === false) continue
+    if (!belongsToLevel(nodes, n, levelId)) continue
+    if (n.type === 'wall' && Array.isArray(n.start) && Array.isArray(n.end)) {
+      levelWalls.push(n)
+    } else if (n.type === 'slab' && Array.isArray(n.polygon) && n.polygon.length >= 3) {
+      levelSlabs.push(n)
+    } else if ((n.type === 'zone' || n.type === 'room') && Array.isArray(n.polygon) && n.polygon.length >= 3) {
+      const label = `${String(n.name ?? '')} ${String(n.category ?? '')}`
+      if (OUTDOOR_ZONE_NAME_RE.test(label)) {
+        outdoorZonePolys.push(n.polygon as ReadonlyArray<readonly [number, number]>)
+      }
+    }
+  }
+
+  if (levelWalls.length < 3 || levelSlabs.length === 0) return nodes
+
+  const canonicalWalls = extractCanonicalWalls(nodes as Readonly<Record<string, KernelSceneNodeLike>>, levelId)
+  let baseWallElev = Number.POSITIVE_INFINITY
+  let hSum = 0
+  for (const w of levelWalls) {
+    const e = typeof w.elevation === 'number' && Number.isFinite(w.elevation) ? w.elevation : 0
+    if (e < baseWallElev) baseWallElev = e
+    hSum += resolveWallHeightM(nodes, w, 2.55)
+  }
+  if (!Number.isFinite(baseWallElev)) baseWallElev = 0
+  const avgWallH = hSum / levelWalls.length
+
+  const excludedSlabIds = new Set<string>()
+  // First pass: check explicit outdoor/canopy slabs (name, outdoor zone, or ceiling-height canopy)
+  // AND check whether at least one slab on this level is enclosed by a closed wall loop (>= 4 walls).
+  const hasClosedBuildingShell =
+    levelWalls.length >= 4 &&
+    levelSlabs.some(
+      (slab) => !isOutdoorOrUnwalledSlab(slab as KernelSceneNodeLike, canonicalWalls, outdoorZonePolys, baseWallElev),
+    )
+
+  for (const slab of levelSlabs) {
+    const slabElev = typeof slab.elevation === 'number' && Number.isFinite(slab.elevation) ? slab.elevation : 0
+    const rawLabel = `${String(slab.name ?? '')} ${String(slab.category ?? '')} ${String(slab.role ?? '')} ${String(slab.material ?? '')}`
+    const isCanopy =
+      CANOPY_OR_OUTDOOR_SLAB_RE.test(rawLabel) || slabElev >= baseWallElev + Math.max(1.2, avgWallH - 0.35)
+    const isNamedOrZoneOutdoor = isOutdoorOrUnwalledSlab(
+      slab as KernelSceneNodeLike,
+      hasClosedBuildingShell ? canonicalWalls : [],
+      outdoorZonePolys,
+      baseWallElev,
+    )
+    if (isCanopy || isNamedOrZoneOutdoor) {
+      excludedSlabIds.add(slab.id)
+    }
+  }
+
+  if (excludedSlabIds.size === 0) return nodes
+  const filtered: Record<string, SceneNodeLike> = {}
+  for (const [id, n] of Object.entries(nodes)) {
+    if (!excludedSlabIds.has(id)) filtered[id] = n
+  }
+  return filtered
+}
 
 /**
  * Resolve a wall's true height in meters: explicit `wall.height` -> enclosing `level.height` -> fallback.
@@ -146,13 +226,14 @@ export function clusterLevelFootprints(
   levelId: string | null,
   gapToleranceM = 0.35,
 ): FootprintCluster[] {
+  const enclosedNodes = excludeOutdoorLevelSlabs(nodes, levelId)
   const clusters = kernelClusterLevelFootprints(
-    nodes as Readonly<Record<string, KernelSceneNodeLike>>,
+    enclosedNodes as Readonly<Record<string, KernelSceneNodeLike>>,
     levelId,
     gapToleranceM,
   )
   if (clusters.length === 0) {
-    const b = computeLevelBounds(nodes, levelId)
+    const b = computeLevelBounds(enclosedNodes, levelId)
     return [
       {
         minX: b.minX,
@@ -186,6 +267,7 @@ export function computeLevelBounds(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   levelId: string | null,
 ): { minX: number; maxX: number; minZ: number; maxZ: number; avgWallHeightM: number; baseElevationM: number } {
+  const enclosedNodes = excludeOutdoorLevelSlabs(nodes, levelId)
   let minX = Number.POSITIVE_INFINITY
   let maxX = Number.NEGATIVE_INFINITY
   let minZ = Number.POSITIVE_INFINITY
@@ -194,9 +276,9 @@ export function computeLevelBounds(
   let hCount = 0
   let minElev = Number.POSITIVE_INFINITY
 
-  for (const n of Object.values(nodes)) {
+  for (const n of Object.values(enclosedNodes)) {
     if (n.visible === false) continue
-    if (!belongsToLevel(nodes, n, levelId)) continue
+    if (!belongsToLevel(enclosedNodes, n, levelId)) continue
 
     if (n.type === 'wall' && Array.isArray(n.start) && Array.isArray(n.end)) {
       const sx = Number(n.start[0])

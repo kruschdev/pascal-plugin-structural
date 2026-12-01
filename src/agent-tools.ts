@@ -12,7 +12,7 @@ const Vec3 = z.tuple([z.number(), z.number(), z.number()])
 const SpeciesEnum = z.enum(['df-l-2', 'spf-2', 'syp-2', 'hem-fir-2'])
 const StudSizeEnum = z.enum(['2x4', '2x6'])
 const StudSpacingEnum = z.union([z.literal(12), z.literal(16), z.literal(24)])
-const FloorSystemEnum = z.enum(['dimensional', 'tji-ijoist', 'open-web-truss'])
+const FloorSystemEnum = z.enum(['dimensional', 'tji-ijoist', 'open-web-truss', 'slab-on-grade'])
 const RoofSystemEnum = z.enum([
   'stick-rafter',
   'fink-truss',

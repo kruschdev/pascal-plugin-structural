@@ -102,7 +102,7 @@ function isOutdoorLandscapeSlab(slab: SceneNodeLike): boolean {
 export function deriveRequiredFirestops(params: {
   nodes: Readonly<Record<string, SceneNodeLike>>
   levelId: string | null
-  floorSystem?: 'dimensional' | 'tji-ijoist' | 'open-web-truss'
+  floorSystem?: 'dimensional' | 'tji-ijoist' | 'open-web-truss' | 'slab-on-grade'
   hasAttic?: boolean
 }): DerivedFirestopSpec[] {
   const { nodes, levelId, floorSystem = 'dimensional', hasAttic = false } = params
@@ -393,7 +393,8 @@ export function deriveRequiredFirestops(params: {
     }
   }
 
-  // 6. IRC R302.12: Floor-ceiling draftstopping (every enclosed floor-ceiling space > 1,000 sq ft; excludes outdoor/landscape slabs)
+  // 6. IRC R302.12: Floor-ceiling draftstopping (every enclosed framed floor-ceiling space > 1,000 sq ft; excludes outdoor/landscape & slab-on-grade)
+  if (floorSystem !== 'slab-on-grade') {
   for (const slab of interiorSlabs) {
     const areaSqFt = polygonAreaSqFt(slab.polygon!)
     const needsDraftstop = areaSqFt > 1000
@@ -426,6 +427,7 @@ export function deriveRequiredFirestops(params: {
         levelId,
       })
     }
+  }
   }
 
   // 7. IRC R302.12.1: Attic draftstopping (> 3,000 sq ft, subdivided into <= 3,000 sq ft compartments; excludes outdoor/landscape slabs)

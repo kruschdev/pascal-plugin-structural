@@ -1229,7 +1229,7 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
   // ============================================================================
   // 2. FLOOR FRAMING SYSTEM (TJI I-JOISTS / WARREN OPEN-WEB TRUSSES / DIMENSIONAL)
   // ============================================================================
-  if (showFloor) {
+  if (showFloor && floorSystem !== 'slab-on-grade') {
     type FloorRegion = {
       poly: ReadonlyArray<Vec2>
       minX: number

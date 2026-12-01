@@ -58,7 +58,7 @@ export type SceneNodeLike = {
 export type LumberSpecies = 'df-l-2' | 'spf-2' | 'syp-2' | 'hem-fir-2'
 export type StudSize = '2x4' | '2x6'
 export type StudSpacingIn = 12 | 16 | 24
-export type FloorSystemKind = 'dimensional' | 'tji-ijoist' | 'open-web-truss'
+export type FloorSystemKind = 'dimensional' | 'tji-ijoist' | 'open-web-truss' | 'slab-on-grade'
 export type RoofSystemKind =
   | 'stick-rafter'
   | 'fink-truss'

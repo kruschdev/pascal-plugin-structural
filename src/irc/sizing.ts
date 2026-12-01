@@ -417,6 +417,21 @@ export function sizeFloorSystem(params: {
     deadLoadPsf = 10,
   } = params
 
+  if (system === 'slab-on-grade') {
+    return {
+      system: 'slab-on-grade',
+      memberLabel: '4" Reinforced Concrete Slab-on-Grade (IRC R506)',
+      depthIn: 4,
+      spacingIn,
+      maxAllowableSpanFt: clearSpanFt,
+      clearSpanFt,
+      girderLinesNeeded: 0,
+      effectiveSpanFt: Number(clearSpanFt.toFixed(2)),
+      joistHangerSku: 'NONE',
+      codeRef: 'IRC R506.1',
+    }
+  }
+
   if (system === 'open-web-truss') {
     const depthIn = clearSpanFt > 26 ? 24 : clearSpanFt > 20 ? 18 : clearSpanFt > 15 ? 14 : 12
     const maxSpan = depthIn === 24 ? 32 : depthIn === 18 ? 26 : depthIn === 14 ? 21 : 17

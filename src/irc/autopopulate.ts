@@ -42,6 +42,7 @@ import {
   type StructuralDesignParams,
   type StudSize,
   type StudSpacingIn,
+  TJI_IJOIST_CATALOG,
   type Vec2,
   type Vec3,
   type WallOverrideRule,
@@ -496,6 +497,57 @@ export function autopopulateStructuralScene(
   }
 
   // 5. Floor Girders + Stacked Columns + Post Caps + Post Bases + Joist Hangers (per connected cluster!)
+  // Inspect the immediate lower walled level (if any) in the same building so upper-story girders align
+  // with interior bearing walls below, span exact lower-story clear height, and seat on IRC R403.1 pad
+  // footings whenever the lower story is a concrete slab-on-grade without basement columns.
+  const lowerLevelInfo = (() => {
+    if (!levelId) return { walls: [] as SceneNodeLike[], storyHeightM: 0, isSlabOnGrade: false }
+    const curLvl = nodes[levelId]
+    if (!curLvl || curLvl.type !== 'level') {
+      return { walls: [] as SceneNodeLike[], storyHeightM: 0, isSlabOnGrade: false }
+    }
+    const curOrder = levelSortOrder(curLvl)
+    const curBldg = typeof curLvl.parentId === 'string' ? curLvl.parentId : null
+    const lowerLevels = Object.values(nodes)
+      .filter((n) => {
+        if (n.type !== 'level' || n.id === levelId) return false
+        if (curBldg && typeof n.parentId === 'string' && n.parentId !== curBldg) return false
+        if (levelSortOrder(n) >= curOrder) return false
+        return Object.values(nodes).some(
+          (c) => c.type === 'wall' && c.visible !== false && belongsToLevel(nodes, c, n.id),
+        )
+      })
+      .sort((a, b) => levelSortOrder(b) - levelSortOrder(a))
+    const lowerLvl = lowerLevels[0]
+    if (!lowerLvl) return { walls: [] as SceneNodeLike[], storyHeightM: 0, isSlabOnGrade: false }
+    const lowerNodes = Object.values(nodes).filter((n) => belongsToLevel(nodes, n, lowerLvl.id))
+    const lowerWalls = lowerNodes.filter(
+      (n) => n.type === 'wall' && n.visible !== false && Array.isArray(n.start) && Array.isArray(n.end),
+    )
+    const lowerAsms = lowerNodes.filter((n) => n.type === 'structural:assembly')
+    const lowerCols = lowerNodes.filter((n) => n.type === 'structural:column')
+    const explicitLevelH =
+      typeof lowerLvl.height === 'number' && Number.isFinite(lowerLvl.height) && lowerLvl.height > 1.5
+        ? lowerLvl.height
+        : 0
+    const avgLowerWallH =
+      lowerWalls.length > 0
+        ? lowerWalls.reduce((sum, w) => sum + resolveWallHeightM(nodes, w, 2.7432), 0) / lowerWalls.length
+        : 0
+    const storyHeightM = explicitLevelH > 1.5 ? explicitLevelH : avgLowerWallH
+    const isSlabOnGrade =
+      lowerAsms.some((a) => a.floorSystem === 'slab-on-grade') ||
+      (lowerCols.length === 0 && isLowestWalledLevelInBuilding(nodes, lowerLvl.id))
+    return { walls: lowerWalls, storyHeightM, isSlabOnGrade }
+  })()
+
+  const maxAllowedFloorSpanFt =
+    floorSystem === 'tji-ijoist'
+      ? Math.max(...TJI_IJOIST_CATALOG.map((t) => t.maxSpanFt[studSpacingIn]))
+      : floorSystem === 'open-web-truss'
+        ? 26
+        : 0
+
   let girderSeq = 0
   for (const cluster of footprintClusters) {
     const cWidthFt = Math.max(6, cluster.widthM * METERS_TO_FEET)
@@ -514,22 +566,134 @@ export function autopopulateStructuralScene(
     if (cFloorSizing.girderLinesNeeded <= 0 || !cFloorSizing.recommendedGirder) continue
 
     const runsAlongX = cluster.maxX - cluster.minX >= cluster.maxZ - cluster.minZ
+    const spanMin = runsAlongX ? cluster.minZ : cluster.minX
+    const spanMax = runsAlongX ? cluster.maxZ : cluster.maxX
+    const girderMaxSpanLimitFt = Math.max(cFloorSizing.maxAllowableSpanFt, maxAllowedFloorSpanFt)
+
+    // Collect interior walls parallel to the girder axis (current level + immediate lower level)
+    // so floor girders snap onto real architectural interior bearing walls rather than cutting open rooms.
+    const parallelWallBuckets: Array<{ coord: number; weightedLen: number }> = []
+    const registerParallelWall = (w: SceneNodeLike, weight: number) => {
+      if (!Array.isArray(w.start) || !Array.isArray(w.end)) return
+      const dx = w.end[0] - w.start[0]
+      const dz = w.end[1] - w.start[1]
+      const len = Math.hypot(dx, dz)
+      if (len < 1.2) return
+      const isParallel = runsAlongX ? Math.abs(dz) < 0.12 && Math.abs(dx) >= 1.2 : Math.abs(dx) < 0.12 && Math.abs(dz) >= 1.2
+      if (!isParallel) return
+      const coord = runsAlongX ? (w.start[1] + w.end[1]) / 2 : (w.start[0] + w.end[0]) / 2
+      if (coord <= spanMin + 0.45 || coord >= spanMax - 0.45) return
+      const existing = parallelWallBuckets.find((b) => Math.abs(b.coord - coord) <= 0.16)
+      if (existing) {
+        existing.weightedLen += len * weight
+      } else {
+        parallelWallBuckets.push({ coord, weightedLen: len * weight })
+      }
+    }
+    for (const w of walls) registerParallelWall(w, 1.0)
+    for (const lw of lowerLevelInfo.walls) registerParallelWall(lw, 1.5)
+
     for (let g = 1; g <= cFloorSizing.girderLinesNeeded; g++) {
       girderSeq += 1
       const frac = g / (cFloorSizing.girderLinesNeeded + 1)
-      const gStart: Vec2 = runsAlongX
-        ? [cluster.minX, cluster.minZ + (cluster.maxZ - cluster.minZ) * frac]
-        : [cluster.minX + (cluster.maxX - cluster.minX) * frac, cluster.minZ]
-      const gEnd: Vec2 = runsAlongX
-        ? [cluster.maxX, cluster.minZ + (cluster.maxZ - cluster.minZ) * frac]
-        : [cluster.minX + (cluster.maxX - cluster.minX) * frac, cluster.maxZ]
-      const girderLenFt = Math.hypot(gEnd[0] - gStart[0], gEnd[1] - gStart[1]) * METERS_TO_FEET
-      // Break long floor girders into clear-span bays <= 12 ft supported by intermediate columns
+      const rawCoord = spanMin + (spanMax - spanMin) * frac
+      let girderCoord = rawCoord
+      if (cFloorSizing.girderLinesNeeded === 1 && parallelWallBuckets.length > 0) {
+        const snapCandidates = parallelWallBuckets
+          .filter((b) => {
+            if (Math.abs(b.coord - rawCoord) > 1.25) return false
+            const leftFt = (b.coord - spanMin) * METERS_TO_FEET
+            const rightFt = (spanMax - b.coord) * METERS_TO_FEET
+            return leftFt <= girderMaxSpanLimitFt && rightFt <= girderMaxSpanLimitFt
+          })
+          .sort((a, b) => b.weightedLen - a.weightedLen)
+        if (snapCandidates[0]) {
+          girderCoord = snapCandidates[0].coord
+        }
+      }
+      const girderTribFt =
+        cFloorSizing.girderLinesNeeded === 1
+          ? Number(
+              Math.max(
+                cFloorSizing.effectiveSpanFt,
+                ((girderCoord - spanMin) * METERS_TO_FEET + (spanMax - girderCoord) * METERS_TO_FEET) / 2,
+              ).toFixed(2),
+            )
+          : cFloorSizing.effectiveSpanFt
+
+      const gStart: Vec2 = runsAlongX ? [cluster.minX, girderCoord] : [girderCoord, cluster.minZ]
+      const gEnd: Vec2 = runsAlongX ? [cluster.maxX, girderCoord] : [girderCoord, cluster.maxZ]
+      const girderLenM = Math.hypot(gEnd[0] - gStart[0], gEnd[1] - gStart[1])
+      const girderLenFt = girderLenM * METERS_TO_FEET
+      // Break long floor girders into clear-span bays <= 12 ft supported by intermediate columns,
+      // shifting any column that would land inside a door/window opening on a parallel bearing wall
+      // to the nearest solid stud jamb so posts never block doorways.
       const postBays = Math.max(1, Math.ceil(girderLenFt / 12))
-      const baySpanFt = girderLenFt / postBays
+      const parallelOpeningIntervals: Array<[number, number]> = []
+      if (postBays > 1 && girderLenM > 0.5) {
+        const gUx = (gEnd[0] - gStart[0]) / girderLenM
+        const gUz = (gEnd[1] - gStart[1]) / girderLenM
+        const allGirderLineWalls = [...walls, ...lowerLevelInfo.walls]
+        for (const w of allGirderLineWalls) {
+          if (!Array.isArray(w.start) || !Array.isArray(w.end)) continue
+          const wx1 = w.start[0]
+          const wz1 = w.start[1]
+          const wx2 = w.end[0]
+          const wz2 = w.end[1]
+          const wLen = Math.hypot(wx2 - wx1, wz2 - wz1)
+          if (wLen < 0.4) continue
+          const perp1 = Math.abs((wx1 - gStart[0]) * -gUz + (wz1 - gStart[1]) * gUx)
+          const perp2 = Math.abs((wx2 - gStart[0]) * -gUz + (wz2 - gStart[1]) * gUx)
+          if (perp1 > 0.35 || perp2 > 0.35) continue
+          const wH = resolveWallHeightM(nodes, w, defaultWallHeightM)
+          const cw = canonicalWallsById.get(w.id)
+          const ops = cw ? normalizeCanonicalWallOpenings(cw.openings, wLen, wH) : extractWallOpenings(nodes, w)
+          const wUx = (wx2 - wx1) / wLen
+          const wUz = (wz2 - wz1) / wLen
+          for (const op of ops) {
+            const ox1 = wx1 + wUx * (op.uCenterM - op.widthM / 2)
+            const oz1 = wz1 + wUz * (op.uCenterM - op.widthM / 2)
+            const ox2 = wx1 + wUx * (op.uCenterM + op.widthM / 2)
+            const oz2 = wz1 + wUz * (op.uCenterM + op.widthM / 2)
+            const tA = ((ox1 - gStart[0]) * gUx + (oz1 - gStart[1]) * gUz) / girderLenM
+            const tB = ((ox2 - gStart[0]) * gUx + (oz2 - gStart[1]) * gUz) / girderLenM
+            const padT = 0.14 / girderLenM
+            parallelOpeningIntervals.push([Math.min(tA, tB) - padT, Math.max(tA, tB) + padT])
+          }
+        }
+      }
+      const baySplitFracs: number[] = [0]
+      for (let p = 1; p < postBays; p++) {
+        let t = p / postBays
+        const hit = parallelOpeningIntervals.find(([lo, hi]) => t >= lo && t <= hi)
+        if (hit) {
+          const minT = (baySplitFracs[baySplitFracs.length - 1] ?? 0) + 0.08
+          const maxT = Math.min(0.95, (p + 0.85) / postBays)
+          const candLo = hit[0] - 0.04 / girderLenM
+          const candHi = hit[1] + 0.04 / girderLenM
+          const loOk = candLo >= minT && !parallelOpeningIntervals.some(([a, b]) => candLo >= a && candLo <= b)
+          const hiOk = candHi <= maxT && !parallelOpeningIntervals.some(([a, b]) => candHi >= a && candHi <= b)
+          if (loOk && hiOk) {
+            t = Math.abs(t - candLo) <= Math.abs(candHi - t) ? candLo : candHi
+          } else if (loOk) {
+            t = candLo
+          } else if (hiOk) {
+            t = candHi
+          }
+        }
+        baySplitFracs.push(t)
+      }
+      baySplitFracs.push(1)
+
+      let maxBaySpanFt = girderLenFt / postBays
+      for (let b = 0; b < postBays; b++) {
+        const spanFt = (baySplitFracs[b + 1]! - baySplitFracs[b]!) * girderLenFt
+        if (spanFt > maxBaySpanFt) maxBaySpanFt = spanFt
+      }
+      const baySpanFt = maxBaySpanFt
       const girderCheck = sizeBeamOrHeader({
         spanFt: baySpanFt,
-        tributaryWidthFt: cFloorSizing.effectiveSpanFt,
+        tributaryWidthFt: girderTribFt,
         role: 'floor-girder',
         liveLoadPsf: design.floorLiveLoadPsf,
         deadLoadPsf: design.floorDeadLoadPsf,
@@ -543,8 +707,8 @@ export function autopopulateStructuralScene(
       const bayGirderIds: string[] = []
 
       for (let b = 0; b < postBays; b++) {
-        const t0 = b / postBays
-        const t1 = (b + 1) / postBays
+        const t0 = baySplitFracs[b]!
+        const t1 = baySplitFracs[b + 1]!
         const bStart: Vec2 = [gStart[0] + (gEnd[0] - gStart[0]) * t0, gStart[1] + (gEnd[1] - gStart[1]) * t0]
         const bEnd: Vec2 = [gStart[0] + (gEnd[0] - gStart[0]) * t1, gStart[1] + (gEnd[1] - gStart[1]) * t1]
         const girderId = nextId('strbm')
@@ -570,7 +734,7 @@ export function autopopulateStructuralScene(
           depthIn: girderCheck.entry.depthIn,
           species: design.species,
           mountStyle: 'flush',
-          tributaryWidthFt: cFloorSizing.effectiveSpanFt,
+          tributaryWidthFt: girderTribFt,
           liveLoadPsf: design.floorLiveLoadPsf,
           deadLoadPsf: design.floorDeadLoadPsf,
           snowLoadPsf: 0,
@@ -602,7 +766,11 @@ export function autopopulateStructuralScene(
       })
 
       // Intermediate support columns + post caps + post bases + spread footings at each bay split
-      const colHeightFt = cluster.avgWallHeightM * METERS_TO_FEET
+      const supportStorySpanM =
+        !includeFoundation && lowerLevelInfo.storyHeightM > 1.5
+          ? lowerLevelInfo.storyHeightM
+          : cluster.avgWallHeightM
+      const colHeightFt = supportStorySpanM * METERS_TO_FEET
       const colAxialLbs = Math.round(girderCheck.uniformLoadPlf * baySpanFt)
       const colSizing = sizeColumnAndFooting({
         axialLoadLbs: colAxialLbs,
@@ -613,32 +781,33 @@ export function autopopulateStructuralScene(
       })
 
       for (let p = 1; p < postBays; p++) {
-        const t = p / postBays
+        const t = baySplitFracs[p]!
         const px = gStart[0] + (gEnd[0] - gStart[0]) * t
         const pz = gStart[1] + (gEnd[1] - gStart[1]) * t
         const colId = nextId('strcol')
         const leftBayId = bayGirderIds[p - 1] ?? firstGirderId
         const rightBayId = bayGirderIds[p]
-        const colBottomY = Number((cluster.baseElevationM - cluster.avgWallHeightM).toFixed(3))
+        const colBottomY = Number((cluster.baseElevationM - supportStorySpanM).toFixed(3))
         const lowerCol = includeFoundation ? undefined : findAlignedLowerColumn(px, pz, colBottomY)
+        const bearsOnFoundation = includeFoundation || (!lowerCol && lowerLevelInfo.isSlabOnGrade)
         createdNodes.push({
           id: colId,
           type: 'structural:column',
           name: `Girder Post #${p} (${colSizing.entry.designation})`,
           parentId: levelId,
           position: [Number(px.toFixed(3)), colBottomY, Number(pz.toFixed(3))],
-          heightM: Number(Math.max(0.8, cluster.avgWallHeightM - girderCheck.entry.depthIn * INCHES_TO_METERS).toFixed(3)),
+          heightM: Number(Math.max(0.8, supportStorySpanM - girderCheck.entry.depthIn * INCHES_TO_METERS).toFixed(3)),
           columnType: colSizing.entry.columnType,
           designation: colSizing.entry.designation,
           widthIn: colSizing.entry.widthIn,
           depthIn: colSizing.entry.depthIn,
           axialLoadLbs: colAxialLbs,
           transfersFromNodeId: leftBayId,
-          transfersToNodeId: includeFoundation ? `footing_${colId}` : lowerCol?.id,
+          transfersToNodeId: bearsOnFoundation ? `footing_${colId}` : lowerCol?.id,
           hasSquashBlocks: floorSystem === 'tji-ijoist',
-          footingWidthIn: includeFoundation ? colSizing.footingWidthIn : 0,
-          footingDepthIn: includeFoundation ? colSizing.footingDepthIn : 0,
-          footingRebar: includeFoundation ? colSizing.footingRebar : 'Transfers to lower story',
+          footingWidthIn: bearsOnFoundation ? colSizing.footingWidthIn : 0,
+          footingDepthIn: bearsOnFoundation ? colSizing.footingDepthIn : 0,
+          footingRebar: bearsOnFoundation ? colSizing.footingRebar : 'Transfers to lower story',
         })
 
         // Post Cap (top of column to girder)
@@ -648,11 +817,11 @@ export function autopopulateStructuralScene(
           attachedNodeIds: rightBayId ? [colId, leftBayId, rightBayId] : [colId, leftBayId],
           name: `${colSizing.recommendedCapSku} Post-to-Girder Cap`,
         })
-        // Standoff Post Base (only when resting on foundation footing)
-        if (includeFoundation) {
+        // Standoff Post Base (when resting on foundation footing / slab-on-grade pad footing)
+        if (bearsOnFoundation) {
           emitConnector({
             sku: colSizing.recommendedBaseSku,
-            position: [px, cluster.baseElevationM - cluster.avgWallHeightM, pz],
+            position: [px, colBottomY, pz],
             attachedNodeIds: [colId],
             name: `${colSizing.recommendedBaseSku} Standoff Post Base`,
           })
@@ -664,7 +833,7 @@ export function autopopulateStructuralScene(
       const girderDepthM = girderCheck.entry.depthIn * INCHES_TO_METERS
       const girderBottomY = girderY - girderDepthM / 2
       const isGirderEndSupported = (pt: Vec2): boolean => {
-        const onWall = walls.some((w) => {
+        const onWall = [...walls, ...lowerLevelInfo.walls].some((w) => {
           const ws = w.start!
           const we = w.end!
           const len = Math.hypot(we[0] - ws[0], we[1] - ws[1])
@@ -705,8 +874,9 @@ export function autopopulateStructuralScene(
       ] as const) {
         if (isGirderEndSupported(pt)) continue
         const colId = nextId('strcol')
-        const endColBottomY = Number((cluster.baseElevationM - cluster.avgWallHeightM).toFixed(3))
+        const endColBottomY = Number((cluster.baseElevationM - supportStorySpanM).toFixed(3))
         const lowerCol = includeFoundation ? undefined : findAlignedLowerColumn(pt[0], pt[1], endColBottomY)
+        const bearsOnFoundation = includeFoundation || (!lowerCol && lowerLevelInfo.isSlabOnGrade)
         createdNodes.push({
           id: colId,
           type: 'structural:column',
@@ -717,18 +887,18 @@ export function autopopulateStructuralScene(
             endColBottomY,
             Number(pt[1].toFixed(3)),
           ],
-          heightM: Number(Math.max(0.8, cluster.avgWallHeightM - girderDepthM).toFixed(3)),
+          heightM: Number(Math.max(0.8, supportStorySpanM - girderDepthM).toFixed(3)),
           columnType: endColSizing.entry.columnType,
           designation: endColSizing.entry.designation,
           widthIn: endColSizing.entry.widthIn,
           depthIn: endColSizing.entry.depthIn,
           axialLoadLbs: endAxialLbs,
           transfersFromNodeId: attachedBayId,
-          transfersToNodeId: includeFoundation ? `footing_${colId}` : lowerCol?.id,
+          transfersToNodeId: bearsOnFoundation ? `footing_${colId}` : lowerCol?.id,
           hasSquashBlocks: floorSystem === 'tji-ijoist',
-          footingWidthIn: includeFoundation ? endColSizing.footingWidthIn : 0,
-          footingDepthIn: includeFoundation ? endColSizing.footingDepthIn : 0,
-          footingRebar: includeFoundation ? endColSizing.footingRebar : 'Transfers to lower story',
+          footingWidthIn: bearsOnFoundation ? endColSizing.footingWidthIn : 0,
+          footingDepthIn: bearsOnFoundation ? endColSizing.footingDepthIn : 0,
+          footingRebar: bearsOnFoundation ? endColSizing.footingRebar : 'Transfers to lower story',
         })
         emitConnector({
           sku: endColSizing.recommendedCapSku,
@@ -736,10 +906,10 @@ export function autopopulateStructuralScene(
           attachedNodeIds: [colId, attachedBayId],
           name: `${endColSizing.recommendedCapSku} End-Post-to-Girder Cap`,
         })
-        if (includeFoundation) {
+        if (bearsOnFoundation) {
           emitConnector({
             sku: endColSizing.recommendedBaseSku,
-            position: [pt[0], cluster.baseElevationM - cluster.avgWallHeightM, pt[1]],
+            position: [pt[0], endColBottomY, pt[1]],
             attachedNodeIds: [colId],
             name: `${endColSizing.recommendedBaseSku} End-Post Standoff Base`,
           })
