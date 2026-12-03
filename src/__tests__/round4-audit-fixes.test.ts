@@ -513,7 +513,7 @@ describe('Round 4 /audit-fix regression suite (STR-A4-BUG-01..08, OPT-01..04, CO
     expect(derived?.codeRef).toBe('IRC R302.11(5)')
     expect(derived?.material).toBe('intumescent-collar')
 
-    expect(structuralAgentTools.version).toBe('0.2.1')
+    expect(structuralAgentTools.version).toBe('0.3.0')
     const sizeTool = structuralAgentTools.tools.find((t) => t.name === 'structural_size_member')
     expect(sizeTool?.input).toHaveProperty('preferredColumnType')
 
