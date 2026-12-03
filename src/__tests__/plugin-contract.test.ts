@@ -37,9 +37,9 @@ describe('Pascal Plugin API v1 & E-016 Agent Contracts', () => {
     expect(StructuralFirestopNode.parse({ object: 'node' }).type).toBe('structural:firestop')
   })
 
-  test('exposes 9 E-016 Zod agent tools with matching headless operations', () => {
+  test('exposes 10 E-016 Zod agent tools with matching headless operations', () => {
     expect(structuralAgentTools.pluginId).toBe('krusch:structural')
-    expect(structuralAgentTools.tools.length).toBe(9)
+    expect(structuralAgentTools.tools.length).toBe(10)
 
     const beamRes = structuralAgentOperations.structural_place_beam(
       {},

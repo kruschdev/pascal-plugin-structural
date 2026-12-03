@@ -6,6 +6,13 @@
 
 import { auditStructuralScene } from './irc/audit'
 import { type AutopopulateStructuralOptions, autopopulateStructuralScene } from './irc/autopopulate'
+import {
+  type DeepFoundationAuditOptions,
+  type DrilledCaissonSpec,
+  type SeismicGradeBeamSpec,
+  auditDeepFoundationRebar,
+  computeDeepFoundationBom,
+} from './irc/deep-foundation'
 import { isApprovedFirestopMaterial } from './irc/fireblocking'
 import { traceStructuralLoadPaths } from './irc/load-path'
 import { generateStructuralSchedulePack } from './irc/schedule'
@@ -740,6 +747,35 @@ export const structuralAgentOperations = {
       tool: 'structural_generate_schedule',
       text: `Generated Structural Schedule Pack: ${pack.beams.length} beam(s), ${pack.columns.length} column(s), ${pack.connectors.length} connector SKU line(s), ${pack.firestops.length} firestop(s), BOM total $${pack.bom.totalMaterialCostUsd.toFixed(2)}.`,
       data: { schedule: pack },
+    }
+  },
+
+  structural_audit_deep_foundation(
+    _nodes: Readonly<Record<string, SceneNodeLike>>,
+    args: {
+      caissons?: readonly DrilledCaissonSpec[]
+      gradeBeams?: readonly SeismicGradeBeamSpec[]
+    } & DeepFoundationAuditOptions = {},
+  ): AgentOperationResult {
+    const caissons = Array.isArray(args.caissons) ? args.caissons : []
+    const gradeBeams = Array.isArray(args.gradeBeams) ? args.gradeBeams : []
+    const audit = auditDeepFoundationRebar(
+      { caissons, gradeBeams },
+      {
+        minCaissonCount: args.minCaissonCount,
+        minCaissonDepthFt: args.minCaissonDepthFt,
+        minBedrockEmbedmentFt: args.minBedrockEmbedmentFt,
+        seismicCategory: args.seismicCategory,
+      },
+    )
+    const bom = computeDeepFoundationBom({ caissons, gradeBeams })
+    return {
+      ok: audit.passed,
+      tool: 'structural_audit_deep_foundation',
+      text: audit.passed
+        ? `ACI 318-19 Deep Foundation Rebar Audit PASSED (${audit.rulesPassed}/${audit.rulesTotal}): ${caissons.length} caisson(s) (${bom.totalDrilledLinearFt} LF), ${gradeBeams.length} grade beam(s), BOM $${bom.totalDeepFoundationUsd.toLocaleString()}.`
+        : `ACI 318-19 Deep Foundation Rebar Audit FAILED (${audit.rulesPassed}/${audit.rulesTotal}, ${audit.errorCount} error(s)).`,
+      data: { audit, bom },
     }
   },
 }

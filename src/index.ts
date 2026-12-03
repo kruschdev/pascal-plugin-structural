@@ -126,6 +126,7 @@ export const structuralChatExtension: PluginChatExtension = {
     structural_trace_load_path: () => import('./ui/chat-card'),
     structural_audit_irc: () => import('./ui/chat-card'),
     structural_generate_schedule: () => import('./ui/chat-card'),
+    structural_audit_deep_foundation: () => import('./ui/chat-card'),
   },
   actions: [
     {

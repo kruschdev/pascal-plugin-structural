@@ -275,5 +275,21 @@ export const structuralAgentTools: PluginAgentTools = {
       },
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
+    {
+      name: 'structural_audit_deep_foundation',
+      title: 'Audit drilled caissons, seismic grade beams & ACI 318-19 rebar detailing',
+      description:
+        'Run the deterministic 10-rule ACI 318-19 Chapters 18 & 25 (SDC D2) rebar inspection auditor and compute drilling/concrete/rebar BOM quantities for drilled hillside caissons and continuous seismic grade beams (catching straight sticks, collinear ties, missing joint spirals, open 90° stirrups, and single-curtain retaining-wall dowels).',
+      runsIn: 'operation',
+      input: {
+        caissons: z.array(z.record(z.string(), z.unknown())),
+        gradeBeams: z.array(z.record(z.string(), z.unknown())),
+        minCaissonCount: z.number().int().min(1).max(200).optional(),
+        minCaissonDepthFt: z.number().min(5).max(150).optional(),
+        minBedrockEmbedmentFt: z.number().min(0).max(100).optional(),
+        seismicCategory: SeismicEnum.optional(),
+      },
+      annotations: { readOnlyHint: true, idempotentHint: true },
+    },
   ],
 }
