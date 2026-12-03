@@ -1,6 +1,6 @@
 # Agent Tools Reference (`@kruschdev/pascal-plugin-structural/agent-tools`)
 
-All 9 tools conform to Pascal `DECISIONS.md E-016` (pure Zod-only contract with zero React, Three.js, viewer, or editor dependencies) and have matching headless implementations in `@kruschdev/pascal-plugin-structural/agent-operations`.
+All 10 tools conform to Pascal `DECISIONS.md E-016` (pure Zod-only contract with zero React, Three.js, viewer, or editor dependencies) and have matching headless implementations in `@kruschdev/pascal-plugin-structural/agent-operations`.
 
 | Tool Name | Kind | Purpose |
 |---|---|---|
@@ -13,3 +13,4 @@ All 9 tools conform to Pascal `DECISIONS.md E-016` (pure Zod-only contract with 
 | `structural_trace_load_path` | Read | Trace continuous gravity load paths, wind/seismic uplift hardware continuity, and `IRC R602.10` braced wall lines. |
 | `structural_audit_irc` | Read | Audit the scene for beam overstress, bearing/jack deficits, undersized footings, missing fire blocking, broken load paths, missing hardware, and Priority #1 MEP beam-boring clashes. |
 | `structural_generate_schedule` | Read | Export Beam/Header, Column/Footing, Connector/Fastener, Fire-Blocking Schedules, and a priced BOM (JSON, CSV, Markdown). |
+| `structural_audit_deep_foundation` | Read | Run the deterministic 10-rule `ACI 318-19` Chapters 18 & 25 (`SDC D2`) rebar inspection audit and drilling/concrete/rebar BOM calculator for drilled hillside caissons and continuous seismic grade beams. |

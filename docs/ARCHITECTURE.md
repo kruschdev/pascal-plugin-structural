@@ -4,10 +4,10 @@ I designed `@kruschdev/pascal-plugin-structural` around Pascal Plugin API v1 and
 
 ## Layer Boundaries (5/5 Verified by `bun run check:render`)
 
-1. **`./irc` (`src/irc/*`)**: Pure framework-free TypeScript (zero React, Three.js, `@pascal-app/*`, or Next.js). Contains all multi-species lumber tables, engineered beam/truss/column/connector catalogs, ASD sizing math, `R302.11`/`R302.12` fire-blocking rules, continuous load-path tracing, auto-population, code audit, schedule pack generation, and priced BOMs.
-2. **`./cad` (`src/cad/*`)**: Pure Three.js procedural PBR geometry builders (zero React or `@pascal-app/editor`). Every build call allocates a fresh `createStructuralMaterialPool()` instance so Pascal `<GeometrySystem>` disposal never disposes materials still referenced by sibling meshes.
+1. **`./irc` (`src/irc/*`)**: Pure framework-free TypeScript (zero React, Three.js, `@pascal-app/*`, or Next.js). Contains all multi-species lumber tables, engineered beam/truss/column/connector catalogs, ASD sizing math, `R302.11`/`R302.12` fire-blocking rules, continuous load-path tracing, `ACI 318-19` deep hillside caisson/grade-beam rebar auditing (`deep-foundation.ts`), auto-population, code audit, schedule pack generation, and priced BOMs.
+2. **`./cad` (`src/cad/*`)**: Pure Three.js procedural PBR geometry builders (zero React or `@pascal-app/editor`), including merged-geometry deep caisson & seismic rebar cages (`deep-foundation.ts`). Every build call allocates fresh materials so Pascal `<GeometrySystem>` disposal never disposes materials still referenced by sibling meshes.
 3. **`./render` (`src/render.ts` + `src/nodes/*`)**: Editor-free viewer plugin defining all 5 `structural:*` node schemas (Zod v4), 3D geometry builders, 2D floorplan symbols, and snapping ports.
-4. **`./agent-tools` & `./agent-operations`**: Pure Zod-only `E-016` tool contracts (9 tools) and headless pure scene operations runnable from MCP servers, CLI scripts, or live editor chat.
+4. **`./agent-tools` & `./agent-operations`**: Pure Zod-only `E-016` tool contracts (10 tools) and headless pure scene operations runnable from MCP servers, CLI scripts, or live editor chat.
 5. **`.` (`src/index.ts` + `src/ui/*`)**: Full Pascal Editor manifest with isolated Zustand UI store (`src/ui/store.ts`), left-rail authoring panel, live `NOT TO CODE` inspector card, 7-tab full-pane Engineering Schedule View, and lazy chat result cards.
 
 ## Hybrid Scene-Graph Persistence
