@@ -16,7 +16,6 @@ import {
   GridHelper,
   Group,
   type Material,
-  Matrix4,
   Mesh,
   MeshStandardMaterial,
   PlaneGeometry,
@@ -112,7 +111,7 @@ function mergeAndDispose(geos: BufferGeometry[], mat: Material): Mesh | null {
 }
 
 function barDiameterIn(sz: RebarBarSize | string | undefined): number {
-  const spec = sz ? REBAR_SPECS[sz as RebarBarSize] : undefined
+  const spec = typeof sz === 'string' && Object.hasOwn(REBAR_SPECS, sz) ? REBAR_SPECS[sz as RebarBarSize] : undefined
   return spec ? spec.diameterIn : 0.75
 }
 
@@ -181,13 +180,16 @@ export function buildDeepFoundationCad(
     const zNorth = spec.bedrockNorthZ ?? minZ
     const ySouth = Number(spec.bedrockSouthY ?? spec.bedrockDatumY ?? -4.0)
     const yNorth = Number(spec.bedrockNorthY ?? spec.bedrockDatumY ?? -4.0)
-    const bedrockYMid = (ySouth + yNorth) / 2
-    const dzSpan = Math.max(1.0, Math.abs(zSouth - zNorth))
-    const bedrockSlopeRad = Math.atan2(yNorth - ySouth, dzSpan)
+    const dzSigned = zSouth - zNorth
+    const dzSpan = Math.abs(dzSigned) < 1.0 ? (dzSigned < 0 ? -1.0 : 1.0) : dzSigned
+    // Use atan(slope) (not atan2) so reversed zSouth < zNorth stays right-side up in (-PI/2, +PI/2)
+    // Right-handed X-rotation maps local (0, 0, z) -> y' = -z * sin(theta), so dy/dz = -tan(theta) => theta = atan((yNorth - ySouth) / (zSouth - zNorth))
+    const bedrockSlopeRad = Math.atan((yNorth - ySouth) / dzSpan)
+    const bedrockYAtCenter = ySouth + ((zSouth - centerZ) / dzSpan) * (yNorth - ySouth)
 
     const bedrockGroup = new Group()
     bedrockGroup.name = 'bedrock-horizon'
-    bedrockGroup.position.set(centerX, bedrockYMid, centerZ)
+    bedrockGroup.position.set(centerX, bedrockYAtCenter, centerZ)
     bedrockGroup.rotation.x = bedrockSlopeRad
     const bedrockPlane = new Mesh(
       new PlaneGeometry(spanX, spanZ),
@@ -374,7 +376,6 @@ export function buildDeepFoundationCad(
       Math.hypot(uAxis.x, uAxis.z) < 1e-4
         ? new Vector3(1, 0, 0)
         : new Vector3().crossVectors(worldUp, uAxis).normalize()
-    const vAxis = new Vector3().crossVectors(uAxis, wAxis).normalize()
 
     const widthM = Number(gb.widthIn ?? 24) * DEEP_IN_TO_M
     const depthM = Number(gb.depthIn ?? 24) * DEEP_IN_TO_M
@@ -388,16 +389,30 @@ export function buildDeepFoundationCad(
     const grp = new Group()
     grp.name = `grade_beam_${gb.mark}`
 
-    // Vertical offsets stay dead-plumb along worldUp so stepped hillside beam soffits & stirrups align w/ caissons & wall dowels
+    // Vertical offsets stay dead-plumb along worldUp so stepped hillside beam soffits, concrete end caps & stirrups align w/ caissons & wall dowels
     const toWorld = (u: number, vFromTop: number, w: number) =>
       pStart.clone().addScaledVector(uAxis, u).addScaledVector(worldUp, vFromTop).addScaledVector(wAxis, w)
 
-    const midPt = toWorld(len / 2, -depthM / 2, 0)
-    const basis = new Matrix4().makeBasis(uAxis, vAxis, wAxis)
-    const beamBox = new Mesh(new BoxGeometry(len, depthM, widthM), concreteGlassMat)
-    beamBox.position.copy(midPt)
-    beamBox.quaternion.setFromRotationMatrix(basis)
-    grp.add(beamBox)
+    // Build concrete beam prism with strictly right-handed basis (det = ||uAxis × vPrism|| > 0) so triangle winding & outward normals are never inverted and dead-vertical beams never collapse
+    const vPrism = Math.hypot(uAxis.x, uAxis.z) < 1e-4 ? new Vector3(0, 0, 1) : worldUp
+    const wPrism = new Vector3().crossVectors(uAxis, vPrism).normalize()
+    const beamGeo = new BoxGeometry(len, depthM, widthM)
+    const bPos = beamGeo.getAttribute('position')
+    for (let vi = 0; vi < bPos.count; vi++) {
+      const lx = bPos.getX(vi) // [-len/2, +len/2]
+      const ly = bPos.getY(vi) // [-depthM/2, +depthM/2]
+      const lz = bPos.getZ(vi) // [-widthM/2, +widthM/2]
+      const wp = pStart
+        .clone()
+        .addScaledVector(uAxis, lx + len / 2)
+        .addScaledVector(vPrism, ly - depthM / 2)
+        .addScaledVector(wPrism, lz)
+      bPos.setXYZ(vi, wp.x, wp.y, wp.z)
+    }
+    bPos.needsUpdate = true
+    beamGeo.computeVertexNormals()
+    beamGeo.computeBoundingSphere()
+    grp.add(new Mesh(beamGeo, concreteGlassMat))
 
     const findHorizontalTurnDir = (caissonId: string, outU: Vector3): Vector3 | null => {
       const inc = beamsByCaisson.get(caissonId) ?? []

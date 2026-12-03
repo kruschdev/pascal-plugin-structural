@@ -8,6 +8,7 @@ import { auditStructuralScene } from './irc/audit'
 import { type AutopopulateStructuralOptions, autopopulateStructuralScene } from './irc/autopopulate'
 import {
   type DeepFoundationAuditOptions,
+  type DeepFoundationUnitPricing,
   type DrilledCaissonSpec,
   type SeismicGradeBeamSpec,
   auditDeepFoundationRebar,
@@ -755,6 +756,7 @@ export const structuralAgentOperations = {
     args: {
       caissons?: readonly DrilledCaissonSpec[]
       gradeBeams?: readonly SeismicGradeBeamSpec[]
+      pricing?: DeepFoundationUnitPricing
     } & DeepFoundationAuditOptions = {},
   ): AgentOperationResult {
     const caissons = Array.isArray(args.caissons) ? args.caissons : []
@@ -768,7 +770,7 @@ export const structuralAgentOperations = {
         seismicCategory: args.seismicCategory,
       },
     )
-    const bom = computeDeepFoundationBom({ caissons, gradeBeams })
+    const bom = computeDeepFoundationBom({ caissons, gradeBeams }, args.pricing)
     return {
       ok: audit.passed,
       tool: 'structural_audit_deep_foundation',

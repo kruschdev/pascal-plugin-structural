@@ -86,6 +86,94 @@ const DesignParamsSchema = z
   })
   .optional()
 
+const RebarBarSizeEnum = z.enum(['#3', '#4', '#5', '#6', '#7', '#8'])
+const FiniteNum = z.number().finite()
+const FiniteVec2 = z.tuple([FiniteNum, FiniteNum])
+const FiniteVec3 = z.tuple([FiniteNum, FiniteNum, FiniteNum])
+
+const DrilledCaissonSchema = z.object({
+  id: z.string().min(1),
+  mark: z.string().min(1),
+  gridRef: z.string().optional(),
+  zone: z.string().optional(),
+  positionXZ: FiniteVec2,
+  topY: FiniteNum,
+  gradeBeamTopY: FiniteNum,
+  depthFt: FiniteNum,
+  depthM: FiniteNum.optional(),
+  bottomY: FiniteNum.optional(),
+  localBedrockY: FiniteNum.optional(),
+  bedrockEmbedmentFt: FiniteNum,
+  diameterIn: FiniteNum,
+  concretePsi: FiniteNum,
+  rebarGrade: z.string(),
+  clearCoverEarthIn: FiniteNum,
+  longitudinalCount: FiniteNum.int().min(1),
+  longitudinalBarSize: RebarBarSizeEnum,
+  topHookAngleDeg: FiniteNum,
+  topHookTailIn: FiniteNum,
+  topEmbedIntoBeamIn: FiniteNum,
+  spiralBarSize: RebarBarSizeEnum,
+  spiralPitchTopIn: FiniteNum,
+  spiralTopZoneFt: FiniteNum,
+  spiralPitchShaftIn: FiniteNum,
+  spiralExtendsThroughJoint: z.boolean(),
+  spiralSpliceLapIn: FiniteNum,
+  spiralEndHookDeg: FiniteNum,
+  axialCapacityKips: FiniteNum.optional(),
+  note: z.string().optional(),
+})
+
+const SeismicGradeBeamSchema = z.object({
+  id: z.string().min(1),
+  mark: z.string().min(1),
+  name: z.string().optional(),
+  startCaissonId: z.string().min(1),
+  endCaissonId: z.string().min(1),
+  startXYZ: FiniteVec3,
+  endXYZ: FiniteVec3,
+  widthIn: FiniteNum,
+  depthIn: FiniteNum,
+  isSteppedHillsideTie: z.boolean(),
+  stepDropFt: FiniteNum,
+  stepHookContinuityLapIn: FiniteNum.optional(),
+  concretePsi: FiniteNum,
+  rebarGrade: z.string(),
+  earthCoverBottomSideIn: FiniteNum,
+  topCoverIn: FiniteNum,
+  topBarCount: FiniteNum.int().min(1),
+  topBarSize: RebarBarSizeEnum,
+  bottomBarCount: FiniteNum.int().min(1),
+  bottomBarSize: RebarBarSizeEnum,
+  stirrupBarSize: RebarBarSizeEnum,
+  stirrupClosed: z.boolean(),
+  stirrupHookAngleDeg: FiniteNum,
+  stirrupHookExtIn: FiniteNum,
+  stirrupSpacingHingeIn: FiniteNum,
+  stirrupSpacingMidIn: FiniteNum,
+  cornerContinuityHookDeg: FiniteNum,
+  cornerLapLengthIn: FiniteNum,
+  spliceZone: z.enum(['midspan-staggered-50pct', 'hinge-zone-prohibited']),
+  maxSplicedFractionAtSection: FiniteNum,
+  supportsConcreteWall: z.boolean(),
+  isEarthRetainingWall: z.boolean(),
+  wallStarterCurtains: z.union([z.literal(1), z.literal(2)]).optional(),
+  wallStarterDowelSize: RebarBarSizeEnum.optional(),
+  wallStarterDowelSpacingIn: FiniteNum.optional(),
+  wallStarterHookDeg: FiniteNum.optional(),
+  wallStarterLapIntoWallIn: FiniteNum.optional(),
+  note: z.string().optional(),
+})
+
+const DeepFoundationPricingSchema = z
+  .object({
+    drillingPerLinearFtUsd: FiniteNum.min(0).optional(),
+    concreteAndPumpPerCuYdUsd: FiniteNum.min(0).optional(),
+    rebarFabricatedTiedPerLbUsd: FiniteNum.min(0).optional(),
+    deputySpecialInspectionUsd: FiniteNum.min(0).optional(),
+  })
+  .optional()
+
 export const structuralAgentTools: PluginAgentTools = {
   pluginId: 'krusch:structural',
   apiVersion: 1,
@@ -282,12 +370,13 @@ export const structuralAgentTools: PluginAgentTools = {
         'Run the deterministic 10-rule ACI 318-19 Chapters 18 & 25 (SDC D2) rebar inspection auditor and compute drilling/concrete/rebar BOM quantities for drilled hillside caissons and continuous seismic grade beams (catching straight sticks, collinear ties, missing joint spirals, open 90° stirrups, and single-curtain retaining-wall dowels).',
       runsIn: 'operation',
       input: {
-        caissons: z.array(z.record(z.string(), z.unknown())),
-        gradeBeams: z.array(z.record(z.string(), z.unknown())),
+        caissons: z.array(DrilledCaissonSchema),
+        gradeBeams: z.array(SeismicGradeBeamSchema),
         minCaissonCount: z.number().int().min(1).max(200).optional(),
         minCaissonDepthFt: z.number().min(5).max(150).optional(),
         minBedrockEmbedmentFt: z.number().min(0).max(100).optional(),
         seismicCategory: SeismicEnum.optional(),
+        pricing: DeepFoundationPricingSchema,
       },
       annotations: { readOnlyHint: true, idempotentHint: true },
     },

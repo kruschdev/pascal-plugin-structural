@@ -35,6 +35,24 @@ export const REBAR_SPECS: Readonly<Record<RebarBarSize, RebarBarSpec>> = {
   '#8': { barSize: '#8', diameterIn: 1.0, weightLbPerFt: 2.67, hook90TailIn: 12.0, hook135ExtIn: 6.0, classBLapIn: 48.0 },
 }
 
+function getRebarSpec(size: unknown): RebarBarSpec | undefined {
+  return typeof size === 'string' && Object.hasOwn(REBAR_SPECS, size)
+    ? REBAR_SPECS[size as RebarBarSize]
+    : undefined
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v)
+}
+
+function isFiniteTuple(v: unknown, len: number): v is readonly number[] {
+  if (!Array.isArray(v) || v.length < len) return false
+  for (let i = 0; i < len; i++) {
+    if (!isFiniteNumber(v[i])) return false
+  }
+  return true
+}
+
 export interface DrilledCaissonSpec {
   readonly id: string
   readonly mark: string
@@ -227,12 +245,15 @@ export interface CreateDrilledCaissonInput {
  */
 export function createDrilledCaissonSpec(opts: CreateDrilledCaissonInput): DrilledCaissonSpec {
   const depthM = Number((opts.depthFt * DEEP_FT_TO_M).toFixed(3))
-  const beamDepthM = opts.beamDepthIn * DEEP_IN_TO_M
+  // Minimum 21" beam depth ensures 18" seismic hook embedment fits cleanly beneath 2"–3" top cover
+  const effectiveBeamDepthIn = Math.max(21, opts.beamDepthIn)
+  const beamDepthM = effectiveBeamDepthIn * DEEP_IN_TO_M
   const topY = Number((opts.gradeBeamTopY - beamDepthM).toFixed(3))
   const bottomY = Number((topY - depthM).toFixed(3))
-  const barSize: RebarBarSize = opts.longitudinalBarSize ?? (opts.diameterIn >= 30 ? '#8' : '#7')
-  const bar = REBAR_SPECS[barSize]
-  const topEmbedIntoBeamIn = Math.max(18, opts.beamDepthIn - 3)
+  const defaultBarSize: RebarBarSize = opts.diameterIn >= 30 ? '#8' : '#7'
+  const bar = getRebarSpec(opts.longitudinalBarSize ?? defaultBarSize) ?? REBAR_SPECS[defaultBarSize]
+  const barSize: RebarBarSize = bar.barSize
+  const topEmbedIntoBeamIn = Math.max(18, effectiveBeamDepthIn - 3)
   const bedrockEmbedmentFt = Number(((opts.localBedrockY - bottomY) / DEEP_FT_TO_M).toFixed(1))
 
   return {
@@ -299,8 +320,9 @@ export function createSeismicGradeBeamSpec(opts: CreateSeismicGradeBeamInput): S
   const inferredDepthA = Math.round((a.gradeBeamTopY - a.topY) / DEEP_IN_TO_M)
   const inferredDepthB = Math.round((b.gradeBeamTopY - b.topY) / DEEP_IN_TO_M)
   const depthIn = opts.depthIn ?? Math.max(24, inferredDepthA, inferredDepthB)
-  const barSize: RebarBarSize = opts.barSize ?? (depthIn >= 30 || widthIn >= 30 ? '#8' : '#7')
-  const bar = REBAR_SPECS[barSize]
+  const defaultBarSize: RebarBarSize = depthIn >= 30 || widthIn >= 30 ? '#8' : '#7'
+  const bar = getRebarSpec(opts.barSize ?? defaultBarSize) ?? REBAR_SPECS[defaultBarSize]
+  const barSize: RebarBarSize = bar.barSize
   const dyM = Math.abs(a.gradeBeamTopY - b.gradeBeamTopY)
   const isStepped = dyM > 0.15
   const stepDropFt = isStepped ? Number((dyM / DEEP_FT_TO_M).toFixed(2)) : 0
@@ -376,17 +398,23 @@ export function auditDeepFoundationRebar(
   const rules: RebarInspectionRuleResult[] = []
   const caissonById = new Map(caissons.map((c) => [c.id, c]))
 
-  // Rule 1: Caisson count, drilled depth & unclamped competent bedrock embedment
+  // Rule 1: Caisson count, drilled depth & unclamped competent bedrock embedment (fail-closed on NaN/undefined!)
   {
     const v: string[] = []
     if (caissons.length < minCount) v.push(`Expected >= ${minCount} drilled caisson(s), found ${caissons.length}`)
+    const validEmbeds: number[] = []
     for (const c of caissons) {
-      if (c.depthFt < minDepthFt) v.push(`${c.mark} depth ${c.depthFt}' < ${minDepthFt}'-0" required`)
-      if (c.bedrockEmbedmentFt < minBedrockFt) {
-        v.push(`${c.mark} bedrock embedment ${c.bedrockEmbedmentFt}' < ${minBedrockFt}'-0" min`)
+      if (!(isFiniteNumber(c.depthFt) && c.depthFt >= minDepthFt)) {
+        v.push(`${c.mark ?? c.id}: depth ${c.depthFt}' < ${minDepthFt}'-0" required`)
+      }
+      if (!(isFiniteNumber(c.bedrockEmbedmentFt) && c.bedrockEmbedmentFt >= minBedrockFt)) {
+        v.push(`${c.mark ?? c.id}: bedrock embedment ${c.bedrockEmbedmentFt}' < ${minBedrockFt}'-0" min`)
+      } else {
+        validEmbeds.push(c.bedrockEmbedmentFt)
       }
     }
-    const minEmbed = caissons.length > 0 ? Math.min(...caissons.map((c) => c.bedrockEmbedmentFt)) : 0
+    const minEmbed = validEmbeds.length > 0 ? Math.min(...validEmbeds) : 0
+    const totalLf = caissons.reduce((s, c) => s + (isFiniteNumber(c.depthFt) ? c.depthFt : 0), 0)
     rules.push({
       code: 'ACI-CAISSON-COUNT-DEPTH',
       reference: 'CBC §1810.3 / Hillside Geotechnical Criteria',
@@ -395,7 +423,7 @@ export function auditDeepFoundationRebar(
       severity: 'error',
       summary:
         v.length === 0
-          ? `${caissons.length} drilled shafts (${caissons.reduce((s, c) => s + c.depthFt, 0)} LF total), min ${minEmbed.toFixed(1)}' unclamped bedrock embedment`
+          ? `${caissons.length} drilled shafts (${totalLf} LF total), min ${minEmbed.toFixed(1)}' unclamped bedrock embedment`
           : `${v.length} violation(s): ${v[0]}`,
       violations: v,
     })
@@ -405,37 +433,44 @@ export function auditDeepFoundationRebar(
   {
     const v: string[] = []
     for (const c of caissons) {
-      const bar = REBAR_SPECS[c.longitudinalBarSize]
+      const bar = getRebarSpec(c.longitudinalBarSize)
       if (!bar) {
-        v.push(`${c.mark}: invalid longitudinalBarSize`)
+        v.push(`${c.mark ?? c.id}: invalid longitudinalBarSize`)
         continue
       }
-      if (c.longitudinalCount < 6) {
+      if (!(isFiniteNumber(c.longitudinalCount) && c.longitudinalCount >= 6)) {
         v.push(`${c.mark}: longitudinalCount=${c.longitudinalCount} < 6 min bars required for circular spiral cage (ACI 318 §10.6.1.1)`)
       }
       if (c.topHookAngleDeg !== 90) {
         v.push(`${c.mark}: STRAIGHT-STICK REJECTION — topHookAngleDeg=${c.topHookAngleDeg}° (must be 90° standard seismic L-hook into grade beam!)`)
       }
-      if (c.topHookTailIn < bar.hook90TailIn - 1e-6) {
+      if (!(isFiniteNumber(c.topHookTailIn) && c.topHookTailIn >= bar.hook90TailIn - 1e-6)) {
         v.push(`${c.mark}: top 90° hook tail ${c.topHookTailIn}" < 12db (${bar.hook90TailIn}" for ${c.longitudinalBarSize})`)
       }
-      const ldhIn = (60000 * 0.8 * bar.diameterIn) / (55 * Math.sqrt(Math.max(2500, c.concretePsi)))
-      if (c.topEmbedIntoBeamIn < Math.max(18, ldhIn)) {
-        v.push(`${c.mark}: top embedment ${c.topEmbedIntoBeamIn}" < max(18", ACI §25.4.3.1 ldh=${ldhIn.toFixed(1)}")`)
+      const psi = isFiniteNumber(c.concretePsi) && c.concretePsi >= 2500 ? c.concretePsi : 0
+      const ldhIn = psi > 0 ? (60000 * 0.8 * bar.diameterIn) / (55 * Math.sqrt(psi)) : Infinity
+      if (!(isFiniteNumber(c.topEmbedIntoBeamIn) && c.topEmbedIntoBeamIn >= Math.max(18, ldhIn))) {
+        v.push(`${c.mark}: top embedment ${c.topEmbedIntoBeamIn}" < max(18", ACI §25.4.3.1 ldh=${Number.isFinite(ldhIn) ? ldhIn.toFixed(1) : 'NaN'}")`)
       }
       const incidentBeams = gradeBeams.filter((gb) => gb.startCaissonId === c.id || gb.endCaissonId === c.id)
       for (const gb of incidentBeams) {
-        const beamTopYAtC = gb.startCaissonId === c.id ? gb.startXYZ[1] : gb.endXYZ[1]
+        const endPt = gb.startCaissonId === c.id ? gb.startXYZ : gb.endXYZ
+        if (!isFiniteTuple(endPt, 3) || !isFiniteNumber(gb.depthIn) || !isFiniteNumber(gb.topCoverIn) || !isFiniteNumber(c.topY)) {
+          v.push(`${c.mark}↔${gb.mark ?? gb.id}: missing finite elevation/depth coordinates for soffit verification`)
+          continue
+        }
+        const beamTopYAtC = endPt[1]!
         const beamSoffitY = beamTopYAtC - gb.depthIn * DEEP_IN_TO_M
-        if (c.topY < beamSoffitY - 0.015) {
+        if (!(c.topY >= beamSoffitY - 0.015)) {
           v.push(`${c.mark}↔${gb.mark}: soffit mismatch — caisson cutoff ${c.topY.toFixed(3)}m drops below ${gb.mark} soffit ${beamSoffitY.toFixed(3)}m`)
         }
         const maxAllowedEmbedIn = gb.depthIn - gb.topCoverIn + 0.1
-        if (c.topEmbedIntoBeamIn > maxAllowedEmbedIn) {
+        if (!(isFiniteNumber(c.topEmbedIntoBeamIn) && c.topEmbedIntoBeamIn <= maxAllowedEmbedIn)) {
           v.push(`${c.mark}↔${gb.mark}: caisson top embedment ${c.topEmbedIntoBeamIn}" protrudes past ${gb.mark} top cover (max ${maxAllowedEmbedIn.toFixed(1)}")`)
         }
       }
     }
+    const totalBars = caissons.reduce((s, c) => s + (isFiniteNumber(c.longitudinalCount) ? c.longitudinalCount : 0), 0)
     rules.push({
       code: 'ACI-NO-STRAIGHT-STICKS-TOP',
       reference: 'ACI 318-19 §18.13.4.3, §25.3.1 & §25.4.3.1',
@@ -444,41 +479,46 @@ export function auditDeepFoundationRebar(
       severity: 'error',
       summary:
         v.length === 0
-          ? `100% of ${caissons.reduce((s, c) => s + c.longitudinalCount, 0)} vertical caisson bars satisfy >=6 bars, 90° 12db L-hooks, ACI ldh, & soffit/top-cover alignment`
+          ? `100% of ${totalBars} vertical caisson bars satisfy >=6 bars, 90° 12db L-hooks, ACI ldh, & soffit/top-cover alignment`
           : `${v.length} violation(s): ${v[0]}`,
       violations: v,
     })
   }
 
-  // Rule 3: Continuous #4 Helical Spiral Confinement Extending Through Caisson-to-Grade-Beam Joint
+  // Rule 3: Continuous Helical Spiral Confinement Extending Through Caisson-to-Grade-Beam Joint (validates spiralBarSize 48db lap!)
   {
     const v: string[] = []
     for (const c of caissons) {
-      if (c.spiralPitchTopIn > 4.0 || c.spiralPitchTopIn <= 0) {
-        v.push(`${c.mark}: top plastic-hinge spiral pitch ${c.spiralPitchTopIn}" exceeds 4" max`)
+      const sp = getRebarSpec(c.spiralBarSize)
+      if (!sp) {
+        v.push(`${c.mark ?? c.id}: invalid spiralBarSize`)
+        continue
       }
-      if (c.spiralTopZoneFt < 5.0) {
+      if (!(isFiniteNumber(c.spiralPitchTopIn) && c.spiralPitchTopIn > 0 && c.spiralPitchTopIn <= 4.0)) {
+        v.push(`${c.mark}: top plastic-hinge spiral pitch ${c.spiralPitchTopIn}" must be in (0", 4"]`)
+      }
+      if (!(isFiniteNumber(c.spiralTopZoneFt) && c.spiralTopZoneFt >= 5.0)) {
         v.push(`${c.mark}: top plastic-hinge confinement zone ${c.spiralTopZoneFt}' < 5'-0" min`)
       }
-      if (c.spiralPitchShaftIn > 6.0 || c.spiralPitchShaftIn <= 0) {
-        v.push(`${c.mark}: shaft spiral pitch ${c.spiralPitchShaftIn}" exceeds 6" max`)
+      if (!(isFiniteNumber(c.spiralPitchShaftIn) && c.spiralPitchShaftIn > 0 && c.spiralPitchShaftIn <= 6.0)) {
+        v.push(`${c.mark}: shaft spiral pitch ${c.spiralPitchShaftIn}" must be in (0", 6"]`)
       }
-      if (!c.spiralExtendsThroughJoint) {
+      if (c.spiralExtendsThroughJoint !== true) {
         v.push(`${c.mark}: spiral confinement must extend through caisson-to-grade-beam joint (ACI 318 §18.13.4.2 / §18.7.5)`)
       }
-      if (c.spiralSpliceLapIn < 24.0 || c.spiralEndHookDeg !== 135) {
-        v.push(`${c.mark}: spiral splice requires >= 48db (24") lap + 135° seismic hooks into confined core`)
+      if (!(isFiniteNumber(c.spiralSpliceLapIn) && c.spiralSpliceLapIn >= sp.classBLapIn - 1e-6) || c.spiralEndHookDeg !== 135) {
+        v.push(`${c.mark}: spiral splice requires >= 48db (${sp.classBLapIn}" for ${sp.barSize}) lap + 135° seismic hooks into confined core`)
       }
     }
     rules.push({
       code: 'ACI-CONFINEMENT-SPIRAL',
       reference: 'ACI 318-19 §18.13.4.2 & §18.13.5.7',
-      title: 'Continuous #4 Helical Spiral Through Joint (<= 4" O.C. Top Hinge / <= 6" O.C. Shaft)',
+      title: 'Continuous Helical Spiral Through Joint (<= 4" O.C. Top Hinge / <= 6" O.C. Shaft)',
       status: v.length === 0 ? 'PASS' : 'FAIL',
       severity: 'error',
       summary:
         v.length === 0
-          ? `All ${caissons.length} cages confined continuously through grade-beam joint w/ helical spiral, 24" lap + 135° hooks`
+          ? `All ${caissons.length} cages confined continuously through grade-beam joint w/ helical spiral, >=48db lap + 135° hooks`
           : `${v.length} violation(s): ${v[0]}`,
       violations: v,
     })
@@ -488,25 +528,33 @@ export function auditDeepFoundationRebar(
   {
     const v: string[] = []
     for (const c of caissons) {
-      const bar = REBAR_SPECS[c.longitudinalBarSize]
-      const spiral = REBAR_SPECS[c.spiralBarSize]
+      const bar = getRebarSpec(c.longitudinalBarSize)
+      const spiral = getRebarSpec(c.spiralBarSize)
       if (!bar || !spiral) {
-        v.push(`${c.mark}: invalid longitudinal/spiral barSize`)
+        v.push(`${c.mark ?? c.id}: invalid longitudinal/spiral barSize`)
+        continue
+      }
+      if (!(isFiniteNumber(c.diameterIn) && c.diameterIn >= 18) || !(isFiniteNumber(c.clearCoverEarthIn) && c.clearCoverEarthIn >= 3.0)) {
+        v.push(`${c.mark}: invalid shaft diameter (${c.diameterIn}") or clear earth cover (${c.clearCoverEarthIn}" < 3.0")`)
         continue
       }
       const cageOuterRadiusIn = c.diameterIn / 2 - c.clearCoverEarthIn
       const barRingRadiusIn = cageOuterRadiusIn - spiral.diameterIn - bar.diameterIn / 2
-      if (c.clearCoverEarthIn < 3.0) v.push(`${c.mark}: clear earth cover ${c.clearCoverEarthIn}" < 3.0" required`)
-      if (barRingRadiusIn <= 3.0) v.push(`${c.mark}: longitudinal cage ring radius too congested (${barRingRadiusIn.toFixed(2)}")`)
-      const clearCircIn = (2 * Math.PI * barRingRadiusIn) / Math.max(1, c.longitudinalCount) - bar.diameterIn
+      if (!(barRingRadiusIn > 3.0)) v.push(`${c.mark}: longitudinal cage ring radius too congested (${barRingRadiusIn.toFixed(2)}")`)
+      const nBars = isFiniteNumber(c.longitudinalCount) && c.longitudinalCount > 0 ? c.longitudinalCount : 0
+      const clearCircIn = nBars > 0 ? (2 * Math.PI * barRingRadiusIn) / nBars - bar.diameterIn : -1
       const minCircClearIn = Math.max(1.5, 1.5 * bar.diameterIn)
-      if (clearCircIn < minCircClearIn) {
+      if (!(clearCircIn >= minCircClearIn)) {
         v.push(`${c.mark}: circumferential bar clear spacing ${clearCircIn.toFixed(2)}" < ACI §25.2.3 min ${minCircClearIn.toFixed(2)}"`)
       }
       for (const gb of gradeBeams) {
         if (gb.startCaissonId !== c.id && gb.endCaissonId !== c.id) continue
+        if (!isFiniteNumber(gb.widthIn) || !isFiniteNumber(gb.earthCoverBottomSideIn)) {
+          v.push(`${c.mark}↔${gb.mark ?? gb.id}: missing finite grade beam width or earth cover`)
+          continue
+        }
         const availableBeamHalfCoreIn = gb.widthIn / 2 - gb.earthCoverBottomSideIn
-        if (availableBeamHalfCoreIn < cageOuterRadiusIn - 1e-6) {
+        if (!(availableBeamHalfCoreIn >= cageOuterRadiusIn - 1e-6)) {
           v.push(
             `${c.mark}↔${gb.mark}: caisson cage outer radius (${cageOuterRadiusIn.toFixed(1)}") protrudes outside ${gb.widthIn}" grade beam clear core (${availableBeamHalfCoreIn.toFixed(1)}")`,
           )
@@ -514,11 +562,19 @@ export function auditDeepFoundationRebar(
       }
     }
     for (const gb of gradeBeams) {
-      if (gb.earthCoverBottomSideIn < 3.0) v.push(`${gb.mark}: bottom/side earth cover ${gb.earthCoverBottomSideIn}" < 3.0" required`)
-      if (gb.topCoverIn < 2.0) v.push(`${gb.mark}: top cover ${gb.topCoverIn}" < 2.0" required`)
-      const stSpec = REBAR_SPECS[gb.stirrupBarSize]
+      if (!(isFiniteNumber(gb.earthCoverBottomSideIn) && gb.earthCoverBottomSideIn >= 3.0)) {
+        v.push(`${gb.mark ?? gb.id}: bottom/side earth cover ${gb.earthCoverBottomSideIn}" < 3.0" required`)
+      }
+      if (!(isFiniteNumber(gb.topCoverIn) && gb.topCoverIn >= 2.0)) {
+        v.push(`${gb.mark ?? gb.id}: top cover ${gb.topCoverIn}" < 2.0" required`)
+      }
+      if (!(isFiniteNumber(gb.widthIn) && gb.widthIn > 0)) {
+        v.push(`${gb.mark ?? gb.id}: invalid grade beam widthIn (${gb.widthIn})`)
+        continue
+      }
+      const stSpec = getRebarSpec(gb.stirrupBarSize)
       if (!stSpec) {
-        v.push(`${gb.mark}: invalid stirrupBarSize`)
+        v.push(`${gb.mark ?? gb.id}: invalid stirrupBarSize`)
         continue
       }
       const stDia = stSpec.diameterIn
@@ -526,17 +582,21 @@ export function auditDeepFoundationRebar(
         ['top', gb.topBarCount, gb.topBarSize],
         ['bottom', gb.bottomBarCount, gb.bottomBarSize],
       ] as const) {
-        const barSpec = REBAR_SPECS[sz]
+        const barSpec = getRebarSpec(sz)
         if (!barSpec) {
-          v.push(`${gb.mark}: invalid ${label}BarSize`)
+          v.push(`${gb.mark ?? gb.id}: invalid ${label}BarSize`)
+          continue
+        }
+        if (!(isFiniteNumber(cnt) && cnt >= 1)) {
+          v.push(`${gb.mark ?? gb.id}: invalid ${label}BarCount (${cnt})`)
           continue
         }
         const db = barSpec.diameterIn
-        if (cnt > 1) {
+        if (cnt > 1 && isFiniteNumber(gb.earthCoverBottomSideIn)) {
           const innerWidthIn = gb.widthIn - 2 * gb.earthCoverBottomSideIn - 2 * stDia
           const clearSpacingIn = (innerWidthIn - cnt * db) / (cnt - 1)
           const minClearIn = Math.max(1.0, db)
-          if (clearSpacingIn < minClearIn) {
+          if (!(clearSpacingIn >= minClearIn)) {
             v.push(`${gb.mark} ${label} bars: clear spacing ${clearSpacingIn.toFixed(2)}" < ACI §25.2.1 min ${minClearIn.toFixed(2)}"`)
           }
         }
@@ -566,20 +626,20 @@ export function auditDeepFoundationRebar(
       incidentDirs.set(c.id, [])
     }
     for (const gb of gradeBeams) {
-      if (gb.startCaissonId === gb.endCaissonId) {
-        v.push(`${gb.mark}: self-loop grade beam on ${gb.startCaissonId}`)
+      if (!gb.startCaissonId || !gb.endCaissonId || gb.startCaissonId === gb.endCaissonId) {
+        v.push(`${gb.mark ?? gb.id}: missing endpoints or self-loop grade beam on ${gb.startCaissonId}`)
         continue
       }
       const a = caissonById.get(gb.startCaissonId)
       const b = caissonById.get(gb.endCaissonId)
-      if (!a || !b) {
-        v.push(`${gb.mark}: references unknown caisson (${gb.startCaissonId} -> ${gb.endCaissonId})`)
+      if (!a || !b || !isFiniteTuple(a.positionXZ, 2) || !isFiniteTuple(b.positionXZ, 2)) {
+        v.push(`${gb.mark ?? gb.id}: references unknown caisson or non-finite positionXZ (${gb.startCaissonId} -> ${gb.endCaissonId})`)
         continue
       }
       adj.get(a.id)!.add(b.id)
       adj.get(b.id)!.add(a.id)
-      const dx = b.positionXZ[0] - a.positionXZ[0]
-      const dz = b.positionXZ[1] - a.positionXZ[1]
+      const dx = b.positionXZ[0]! - a.positionXZ[0]!
+      const dz = b.positionXZ[1]! - a.positionXZ[1]!
       const lenXZ = Math.hypot(dx, dz)
       if (lenXZ > 1e-4) {
         incidentDirs.get(a.id)!.push([dx / lenXZ, dz / lenXZ])
@@ -590,7 +650,7 @@ export function auditDeepFoundationRebar(
       const deg = adj.get(c.id)?.size ?? 0
       const dirs = incidentDirs.get(c.id) ?? []
       if (deg < 2) {
-        v.push(`${c.mark}: under-tied caisson (degree=${deg} < 2 orthogonal tie beams required in SDC ${sdc})`)
+        v.push(`${c.mark ?? c.id}: under-tied caisson (degree=${deg} < 2 orthogonal tie beams required in SDC ${sdc})`)
         continue
       }
       let maxCross = 0
@@ -600,7 +660,7 @@ export function auditDeepFoundationRebar(
           if (cross > maxCross) maxCross = cross
         }
       }
-      if (maxCross < 0.5) {
+      if (!(maxCross >= 0.5)) {
         v.push(
           `${c.mark}: collinear-only tie beams (max |u×v|=${maxCross.toFixed(2)} < 0.50 — missing orthogonal transverse tie per ACI 318 §18.13.3.1!)`,
         )
@@ -640,23 +700,23 @@ export function auditDeepFoundationRebar(
   {
     const v: string[] = []
     for (const gb of gradeBeams) {
-      const st = REBAR_SPECS[gb.stirrupBarSize]
+      const st = getRebarSpec(gb.stirrupBarSize)
       if (!st) {
-        v.push(`${gb.mark}: invalid stirrupBarSize`)
+        v.push(`${gb.mark ?? gb.id}: invalid stirrupBarSize`)
         continue
       }
-      if (!gb.stirrupClosed) v.push(`${gb.mark}: open U-stirrups prohibited in SDC ${sdc} (must be closed seismic hoops)`)
+      if (gb.stirrupClosed !== true) v.push(`${gb.mark}: open U-stirrups prohibited in SDC ${sdc} (must be closed seismic hoops)`)
       if (gb.stirrupHookAngleDeg !== 135) {
         v.push(`${gb.mark}: stirrup hook angle ${gb.stirrupHookAngleDeg}° rejected (must be 135° seismic hook!)`)
       }
-      if (gb.stirrupHookExtIn < st.hook135ExtIn - 1e-6) {
+      if (!(isFiniteNumber(gb.stirrupHookExtIn) && gb.stirrupHookExtIn >= st.hook135ExtIn - 1e-6)) {
         v.push(`${gb.mark}: 135° hook extension ${gb.stirrupHookExtIn}" < max(6db, 3") = ${st.hook135ExtIn}"`)
       }
-      if (gb.stirrupSpacingHingeIn > 6.0 || gb.stirrupSpacingHingeIn <= 0) {
-        v.push(`${gb.mark}: 2h hinge-zone stirrup spacing ${gb.stirrupSpacingHingeIn}" > 6" max`)
+      if (!(isFiniteNumber(gb.stirrupSpacingHingeIn) && gb.stirrupSpacingHingeIn > 0 && gb.stirrupSpacingHingeIn <= 6.0)) {
+        v.push(`${gb.mark}: 2h hinge-zone stirrup spacing ${gb.stirrupSpacingHingeIn}" must be in (0", 6"]`)
       }
-      if (gb.stirrupSpacingMidIn > 12.0 || gb.stirrupSpacingMidIn <= 0) {
-        v.push(`${gb.mark}: mid-span stirrup spacing ${gb.stirrupSpacingMidIn}" > 12" max`)
+      if (!(isFiniteNumber(gb.stirrupSpacingMidIn) && gb.stirrupSpacingMidIn > 0 && gb.stirrupSpacingMidIn <= 12.0)) {
+        v.push(`${gb.mark}: mid-span stirrup spacing ${gb.stirrupSpacingMidIn}" must be in (0", 12"]`)
       }
     }
     rules.push({
@@ -677,24 +737,24 @@ export function auditDeepFoundationRebar(
   {
     const v: string[] = []
     for (const gb of gradeBeams) {
-      const topBar = REBAR_SPECS[gb.topBarSize]
-      const botBar = REBAR_SPECS[gb.bottomBarSize]
+      const topBar = getRebarSpec(gb.topBarSize)
+      const botBar = getRebarSpec(gb.bottomBarSize)
       if (!topBar || !botBar) {
-        v.push(`${gb.mark}: invalid top/bottom rebar size`)
+        v.push(`${gb.mark ?? gb.id}: invalid top/bottom rebar size`)
         continue
       }
-      if (gb.topBarCount < 2 || gb.bottomBarCount < 2) {
+      if (!(isFiniteNumber(gb.topBarCount) && gb.topBarCount >= 2) || !(isFiniteNumber(gb.bottomBarCount) && gb.bottomBarCount >= 2)) {
         v.push(`${gb.mark}: requires >= 2 continuous top and >= 2 continuous bottom bars (ACI 318 §18.13.3)`)
       }
       const reqLapIn = Math.max(topBar.classBLapIn, botBar.classBLapIn)
       if (gb.cornerContinuityHookDeg !== 90) {
         v.push(`${gb.mark}: STRAIGHT-STICK CORNER REJECTION — cornerContinuityHookDeg=${gb.cornerContinuityHookDeg}° (must wrap 90° horizontally around corners/T-joints!)`)
       }
-      if (gb.cornerLapLengthIn < reqLapIn - 1e-6) {
+      if (!(isFiniteNumber(gb.cornerLapLengthIn) && gb.cornerLapLengthIn >= reqLapIn - 1e-6)) {
         v.push(`${gb.mark}: corner L-bar Class B lap ${gb.cornerLapLengthIn}" < 48db (${reqLapIn}" for ${gb.topBarSize}/${gb.bottomBarSize})`)
       }
       if (gb.isSteppedHillsideTie) {
-        if ((gb.stepHookContinuityLapIn ?? 0) < reqLapIn - 1e-6) {
+        if (!(isFiniteNumber(gb.stepHookContinuityLapIn) && gb.stepHookContinuityLapIn >= reqLapIn - 1e-6)) {
           v.push(`${gb.mark}: stepped hillside tie requires separate hooked step continuity bars >= ${reqLapIn}" (48db) past step`)
         }
       }
@@ -717,8 +777,10 @@ export function auditDeepFoundationRebar(
   {
     const v: string[] = []
     for (const gb of gradeBeams) {
-      if (gb.spliceZone !== 'midspan-staggered-50pct') v.push(`${gb.mark}: lap splices prohibited inside 2h plastic-hinge zones`)
-      if (gb.maxSplicedFractionAtSection > 0.5) v.push(`${gb.mark}: >50% longitudinal bars spliced at single section`)
+      if (gb.spliceZone !== 'midspan-staggered-50pct') v.push(`${gb.mark ?? gb.id}: lap splices prohibited inside 2h plastic-hinge zones`)
+      if (!(isFiniteNumber(gb.maxSplicedFractionAtSection) && gb.maxSplicedFractionAtSection > 0 && gb.maxSplicedFractionAtSection <= 0.5)) {
+        v.push(`${gb.mark ?? gb.id}: invalid or >50% longitudinal bars spliced at single section (${gb.maxSplicedFractionAtSection})`)
+      }
     }
     rules.push({
       code: 'ACI-LAP-SPLICE-STAGGER',
@@ -737,14 +799,21 @@ export function auditDeepFoundationRebar(
   // Rule 9: Retaining & Stem-Wall #5 L-Shaped Starter Dowels (Double-Curtain E.F. Required on Earth-Retaining Walls!)
   {
     const v: string[] = []
-    const wallBeams = gradeBeams.filter((gb) => gb.supportsConcreteWall)
+    const wallBeams = gradeBeams.filter((gb) => gb.supportsConcreteWall || gb.isEarthRetainingWall)
     for (const gb of wallBeams) {
-      if (gb.wallStarterDowelSize !== '#5') v.push(`${gb.mark}: missing #5 retaining/stem-wall starter dowels`)
-      if ((gb.wallStarterDowelSpacingIn ?? 99) > 12) v.push(`${gb.mark}: wall starter dowel spacing > 12" O.C.`)
-      if (gb.wallStarterHookDeg !== 90) v.push(`${gb.mark}: wall starter dowels must have 90° bottom hook anchored in grade beam`)
-      if ((gb.wallStarterLapIntoWallIn ?? 0) < 30) v.push(`${gb.mark}: wall starter vertical lap < 30" (48db for #5)`)
+      if (gb.supportsConcreteWall !== true) {
+        v.push(`${gb.mark ?? gb.id}: earth-retaining wall beam must declare supportsConcreteWall=true and full E.F. starter dowels`)
+      }
+      if (gb.wallStarterDowelSize !== '#5') v.push(`${gb.mark ?? gb.id}: missing #5 retaining/stem-wall starter dowels`)
+      if (!(isFiniteNumber(gb.wallStarterDowelSpacingIn) && gb.wallStarterDowelSpacingIn > 0 && gb.wallStarterDowelSpacingIn <= 12)) {
+        v.push(`${gb.mark ?? gb.id}: wall starter dowel spacing must be in (0", 12"] O.C.`)
+      }
+      if (gb.wallStarterHookDeg !== 90) v.push(`${gb.mark ?? gb.id}: wall starter dowels must have 90° bottom hook anchored in grade beam`)
+      if (!(isFiniteNumber(gb.wallStarterLapIntoWallIn) && gb.wallStarterLapIntoWallIn >= 30)) {
+        v.push(`${gb.mark ?? gb.id}: wall starter vertical lap < 30" (48db for #5)`)
+      }
       if (gb.isEarthRetainingWall && gb.wallStarterCurtains !== 2) {
-        v.push(`${gb.mark}: earth-retaining concrete wall requires double-curtain (wallStarterCurtains=2 E.F.) #5 L-dowels`)
+        v.push(`${gb.mark ?? gb.id}: earth-retaining concrete wall requires double-curtain (wallStarterCurtains=2 E.F.) #5 L-dowels`)
       }
     }
     const efCount = wallBeams.filter((gb) => gb.wallStarterCurtains === 2).length
@@ -766,14 +835,21 @@ export function auditDeepFoundationRebar(
   {
     const v: string[] = []
     for (const c of caissons) {
-      if (c.rebarGrade !== 'ASTM A706 Grade 60') v.push(`${c.mark}: requires ASTM A706 Grade 60 seismic rebar`)
-      if (c.concretePsi < 4000) v.push(`${c.mark}: concrete f'c=${c.concretePsi} psi < 4,000 psi seismic min`)
+      if (c.rebarGrade !== 'ASTM A706 Grade 60') v.push(`${c.mark ?? c.id}: requires ASTM A706 Grade 60 seismic rebar`)
+      if (!(isFiniteNumber(c.concretePsi) && c.concretePsi >= 4000)) {
+        v.push(`${c.mark ?? c.id}: concrete f'c=${c.concretePsi} psi < 4,000 psi seismic min`)
+      }
+      if (!getRebarSpec(c.longitudinalBarSize) || !getRebarSpec(c.spiralBarSize)) {
+        v.push(`${c.mark ?? c.id}: invalid caisson longitudinal/spiral rebar size`)
+      }
     }
     for (const gb of gradeBeams) {
-      if (gb.rebarGrade !== 'ASTM A706 Grade 60') v.push(`${gb.mark}: requires ASTM A706 Grade 60 seismic rebar`)
-      if (gb.concretePsi < 4000) v.push(`${gb.mark}: concrete f'c=${gb.concretePsi} psi < 4,000 psi seismic min`)
-      if (!REBAR_SPECS[gb.topBarSize] || !REBAR_SPECS[gb.bottomBarSize]) {
-        v.push(`${gb.mark}: invalid top/bottom rebar size`)
+      if (gb.rebarGrade !== 'ASTM A706 Grade 60') v.push(`${gb.mark ?? gb.id}: requires ASTM A706 Grade 60 seismic rebar`)
+      if (!(isFiniteNumber(gb.concretePsi) && gb.concretePsi >= 4000)) {
+        v.push(`${gb.mark ?? gb.id}: concrete f'c=${gb.concretePsi} psi < 4,000 psi seismic min`)
+      }
+      if (!getRebarSpec(gb.topBarSize) || !getRebarSpec(gb.bottomBarSize) || !getRebarSpec(gb.stirrupBarSize)) {
+        v.push(`${gb.mark ?? gb.id}: invalid top/bottom/stirrup rebar size`)
       }
     }
     rules.push({
@@ -819,10 +895,22 @@ export function computeDeepFoundationBom(
   pricing: DeepFoundationUnitPricing = {},
 ): DeepFoundationBomSummary {
   const { caissons, gradeBeams } = input
-  const drillingRate = pricing.drillingPerLinearFtUsd ?? 115
-  const concreteRate = pricing.concreteAndPumpPerCuYdUsd ?? 315
-  const rebarRate = pricing.rebarFabricatedTiedPerLbUsd ?? 2.65
-  const deputyInspection = pricing.deputySpecialInspectionUsd ?? 6800
+  const drillingRate =
+    isFiniteNumber(pricing.drillingPerLinearFtUsd) && pricing.drillingPerLinearFtUsd >= 0
+      ? pricing.drillingPerLinearFtUsd
+      : 115
+  const concreteRate =
+    isFiniteNumber(pricing.concreteAndPumpPerCuYdUsd) && pricing.concreteAndPumpPerCuYdUsd >= 0
+      ? pricing.concreteAndPumpPerCuYdUsd
+      : 315
+  const rebarRate =
+    isFiniteNumber(pricing.rebarFabricatedTiedPerLbUsd) && pricing.rebarFabricatedTiedPerLbUsd >= 0
+      ? pricing.rebarFabricatedTiedPerLbUsd
+      : 2.65
+  const deputyInspection =
+    isFiniteNumber(pricing.deputySpecialInspectionUsd) && pricing.deputySpecialInspectionUsd >= 0
+      ? pricing.deputySpecialInspectionUsd
+      : 6800
 
   let totalDrilledLinearFt = 0
   let concreteCuYdCaissons = 0
@@ -830,25 +918,33 @@ export function computeDeepFoundationBom(
   let rebarLbsCaissonSpirals = 0
 
   for (const c of caissons) {
-    totalDrilledLinearFt += c.depthFt
-    const rFt = c.diameterIn / 24
-    const shaftCuYd = (Math.PI * rFt * rFt * c.depthFt * 1.1) / 27
+    const depthFt = isFiniteNumber(c.depthFt) && c.depthFt > 0 ? c.depthFt : 0
+    const diaIn = isFiniteNumber(c.diameterIn) && c.diameterIn > 0 ? c.diameterIn : 24
+    const coverIn = isFiniteNumber(c.clearCoverEarthIn) && c.clearCoverEarthIn >= 0 ? c.clearCoverEarthIn : 3.0
+    const embedIn = isFiniteNumber(c.topEmbedIntoBeamIn) && c.topEmbedIntoBeamIn >= 0 ? c.topEmbedIntoBeamIn : 18
+    const hookTailIn = isFiniteNumber(c.topHookTailIn) && c.topHookTailIn >= 0 ? c.topHookTailIn : 10.5
+    const longCnt = isFiniteNumber(c.longitudinalCount) && c.longitudinalCount >= 0 ? c.longitudinalCount : 0
+    const topZoneFt = isFiniteNumber(c.spiralTopZoneFt) && c.spiralTopZoneFt >= 0 ? c.spiralTopZoneFt : 6.0
+
+    totalDrilledLinearFt += depthFt
+    const rFt = diaIn / 24
+    const shaftCuYd = (Math.PI * rFt * rFt * depthFt * 1.1) / 27
     concreteCuYdCaissons += shaftCuYd
 
-    const bar = REBAR_SPECS[c.longitudinalBarSize] ?? REBAR_SPECS['#8']
-    const spiral = REBAR_SPECS[c.spiralBarSize] ?? REBAR_SPECS['#4']
-    const barLenFt = c.depthFt - c.clearCoverEarthIn / 12 + (c.topEmbedIntoBeamIn + c.topHookTailIn) / 12
-    rebarLbsCaissonLongitudinal += c.longitudinalCount * barLenFt * bar.weightLbPerFt
+    const bar = getRebarSpec(c.longitudinalBarSize) ?? REBAR_SPECS['#8']
+    const spiral = getRebarSpec(c.spiralBarSize) ?? REBAR_SPECS['#4']
+    const barLenFt = Math.max(0, depthFt - coverIn / 12 + (embedIn + hookTailIn) / 12)
+    rebarLbsCaissonLongitudinal += longCnt * barLenFt * bar.weightLbPerFt
 
-    const spiralRadiusFt = Math.max(0.25, (c.diameterIn / 2 - c.clearCoverEarthIn - spiral.diameterIn / 2) / 12)
+    const spiralRadiusFt = Math.max(0.25, (diaIn / 2 - coverIn - spiral.diameterIn / 2) / 12)
     const circFt = 2 * Math.PI * spiralRadiusFt
-    const safePitchTopIn = Math.max(1.0, c.spiralPitchTopIn)
-    const safePitchShaftIn = Math.max(1.0, c.spiralPitchShaftIn)
+    const safePitchTopIn = isFiniteNumber(c.spiralPitchTopIn) ? Math.max(1.0, c.spiralPitchTopIn) : 3.0
+    const safePitchShaftIn = isFiniteNumber(c.spiralPitchShaftIn) ? Math.max(1.0, c.spiralPitchShaftIn) : 6.0
     const pitchTopFt = safePitchTopIn / 12
     const pitchShaftFt = safePitchShaftIn / 12
-    const jointTurns = c.spiralExtendsThroughJoint ? c.topEmbedIntoBeamIn / safePitchTopIn : 0
-    const topTurns = (c.spiralTopZoneFt * 12) / safePitchTopIn + jointTurns
-    const lowerTurns = Math.max(0, ((c.depthFt - c.spiralTopZoneFt - c.clearCoverEarthIn / 12) * 12) / safePitchShaftIn)
+    const jointTurns = c.spiralExtendsThroughJoint ? embedIn / safePitchTopIn : 0
+    const topTurns = (topZoneFt * 12) / safePitchTopIn + jointTurns
+    const lowerTurns = Math.max(0, ((depthFt - topZoneFt - coverIn / 12) * 12) / safePitchShaftIn)
     const spiralLenFt =
       (topTurns * Math.hypot(circFt, pitchTopFt) + lowerTurns * Math.hypot(circFt, pitchShaftFt)) * 1.1
     rebarLbsCaissonSpirals += spiralLenFt * spiral.weightLbPerFt
@@ -861,48 +957,64 @@ export function computeDeepFoundationBom(
   let rebarLbsWallStarterDowels = 0
 
   for (const gb of gradeBeams) {
-    const dx = gb.endXYZ[0] - gb.startXYZ[0]
-    const dy = gb.endXYZ[1] - gb.startXYZ[1]
-    const dz = gb.endXYZ[2] - gb.startXYZ[2]
+    if (!isFiniteTuple(gb.startXYZ, 3) || !isFiniteTuple(gb.endXYZ, 3)) continue
+    const dx = gb.endXYZ[0]! - gb.startXYZ[0]!
+    const dy = gb.endXYZ[1]! - gb.startXYZ[1]!
+    const dz = gb.endXYZ[2]! - gb.startXYZ[2]!
     const horizLenFt = Math.hypot(dx, dz) / DEEP_FT_TO_M
     const lenFt = Math.hypot(dx, dy, dz) / DEEP_FT_TO_M
-    const stepExtraFt = gb.isSteppedHillsideTie ? gb.stepDropFt : 0
+    const widthIn = isFiniteNumber(gb.widthIn) && gb.widthIn > 0 ? gb.widthIn : 24
+    const depthIn = isFiniteNumber(gb.depthIn) && gb.depthIn > 0 ? gb.depthIn : 24
+    const earthCovIn = isFiniteNumber(gb.earthCoverBottomSideIn) && gb.earthCoverBottomSideIn >= 0 ? gb.earthCoverBottomSideIn : 3.0
+    const topCovIn = isFiniteNumber(gb.topCoverIn) && gb.topCoverIn >= 0 ? gb.topCoverIn : 2.0
+    const stepDropFt = isFiniteNumber(gb.stepDropFt) && gb.stepDropFt >= 0 ? gb.stepDropFt : 0
+    const stepExtraFt = gb.isSteppedHillsideTie ? stepDropFt : 0
     totalGradeBeamLinearFt += lenFt
 
-    const beamCuYd = ((gb.widthIn / 12) * (gb.depthIn / 12) * (lenFt + stepExtraFt * 0.5) * 1.08) / 27
+    const beamCuYd = ((widthIn / 12) * (depthIn / 12) * (lenFt + stepExtraFt * 0.5) * 1.08) / 27
     concreteCuYdGradeBeams += beamCuYd
 
-    const topBar = REBAR_SPECS[gb.topBarSize] ?? REBAR_SPECS['#7']
-    const botBar = REBAR_SPECS[gb.bottomBarSize] ?? REBAR_SPECS['#7']
-    const stirrupBar = REBAR_SPECS[gb.stirrupBarSize] ?? REBAR_SPECS['#4']
-    const stepLapFt = gb.isSteppedHillsideTie ? (2 * (gb.stepHookContinuityLapIn ?? topBar.classBLapIn)) / 12 + gb.stepDropFt : 0
-    const topLenFt = (lenFt + (2 * gb.cornerLapLengthIn) / 12 + stepLapFt) * 1.12
-    const botLenFt = (lenFt + (2 * gb.cornerLapLengthIn) / 12 + stepLapFt) * 1.12
+    const topBar = getRebarSpec(gb.topBarSize) ?? REBAR_SPECS['#7']
+    const botBar = getRebarSpec(gb.bottomBarSize) ?? REBAR_SPECS['#7']
+    const stirrupBar = getRebarSpec(gb.stirrupBarSize) ?? REBAR_SPECS['#4']
+    const cornerLapIn = isFiniteNumber(gb.cornerLapLengthIn) && gb.cornerLapLengthIn >= 0 ? gb.cornerLapLengthIn : topBar.classBLapIn
+    const topBarCnt = isFiniteNumber(gb.topBarCount) && gb.topBarCount >= 0 ? gb.topBarCount : 0
+    const botBarCnt = isFiniteNumber(gb.bottomBarCount) && gb.bottomBarCount >= 0 ? gb.bottomBarCount : 0
+    const topStepLapFt = gb.isSteppedHillsideTie
+      ? (2 * (isFiniteNumber(gb.stepHookContinuityLapIn) ? gb.stepHookContinuityLapIn : topBar.classBLapIn)) / 12 + stepDropFt
+      : 0
+    const botStepLapFt = gb.isSteppedHillsideTie
+      ? (2 * (isFiniteNumber(gb.stepHookContinuityLapIn) ? gb.stepHookContinuityLapIn : botBar.classBLapIn)) / 12 + stepDropFt
+      : 0
+    const topLenFt = (lenFt + (2 * cornerLapIn) / 12 + topStepLapFt) * 1.12
+    const botLenFt = (lenFt + (2 * cornerLapIn) / 12 + botStepLapFt) * 1.12
     rebarLbsGradeBeamLongitudinalAndCorners +=
-      gb.topBarCount * topLenFt * topBar.weightLbPerFt + gb.bottomBarCount * botLenFt * botBar.weightLbPerFt
+      topBarCnt * topLenFt * topBar.weightLbPerFt + botBarCnt * botLenFt * botBar.weightLbPerFt
 
-    const twoHft = (2 * gb.depthIn) / 12
+    const twoHft = (2 * depthIn) / 12
     const hingeSpanFt = Math.min(lenFt, 2 * twoHft)
     const midSpanFt = Math.max(0, lenFt - hingeSpanFt)
-    const safeHingeIn = Math.max(2.0, gb.stirrupSpacingHingeIn)
-    const safeMidIn = Math.max(2.0, gb.stirrupSpacingMidIn)
-    const stepHaunchStirrups = gb.isSteppedHillsideTie ? Math.ceil((gb.stepDropFt * 12) / safeHingeIn) : 0
+    const safeHingeIn = isFiniteNumber(gb.stirrupSpacingHingeIn) ? Math.max(2.0, gb.stirrupSpacingHingeIn) : 6.0
+    const safeMidIn = isFiniteNumber(gb.stirrupSpacingMidIn) ? Math.max(2.0, gb.stirrupSpacingMidIn) : 10.0
+    const hookExtIn = isFiniteNumber(gb.stirrupHookExtIn) && gb.stirrupHookExtIn >= 0 ? gb.stirrupHookExtIn : stirrupBar.hook135ExtIn
+    const stepHaunchStirrups = gb.isSteppedHillsideTie ? Math.ceil((stepDropFt * 12) / safeHingeIn) : 0
     const stirrupCount =
       Math.ceil((hingeSpanFt * 12) / safeHingeIn) +
       Math.ceil((midSpanFt * 12) / safeMidIn) +
       stepHaunchStirrups +
       2
-    const hoopInnerW = Math.max(6, gb.widthIn - 2 * gb.earthCoverBottomSideIn)
-    const hoopInnerH = Math.max(10, gb.depthIn - gb.earthCoverBottomSideIn - gb.topCoverIn)
-    const stirrupPerimFt = (2 * (hoopInnerW + hoopInnerH) + 2 * gb.stirrupHookExtIn + 2) / 12
+    const hoopInnerW = Math.max(6, widthIn - 2 * earthCovIn)
+    const hoopInnerH = Math.max(10, depthIn - earthCovIn - topCovIn)
+    const stirrupPerimFt = (2 * (hoopInnerW + hoopInnerH) + 2 * hookExtIn + 2) / 12
     rebarLbsGradeBeamStirrups += stirrupCount * stirrupPerimFt * stirrupBar.weightLbPerFt
 
-    if (gb.supportsConcreteWall && gb.wallStarterDowelSpacingIn && gb.wallStarterDowelSpacingIn > 0) {
-      const dowelBar = REBAR_SPECS[gb.wallStarterDowelSize ?? '#5'] ?? REBAR_SPECS['#5']
+    if (gb.supportsConcreteWall && isFiniteNumber(gb.wallStarterDowelSpacingIn) && gb.wallStarterDowelSpacingIn > 0) {
+      const dowelBar = getRebarSpec(gb.wallStarterDowelSize) ?? REBAR_SPECS['#5']
       const curtains = gb.wallStarterCurtains ?? (gb.isEarthRetainingWall ? 2 : 1)
       const dowelCount = Math.ceil((horizLenFt * 12) / gb.wallStarterDowelSpacingIn) * curtains
-      const bottomClearIn = gb.earthCoverBottomSideIn + stirrupBar.diameterIn + botBar.diameterIn
-      const dowelLenFt = (gb.depthIn - bottomClearIn + (gb.wallStarterLapIntoWallIn ?? 30) + dowelBar.hook90TailIn) / 12
+      const bottomClearIn = earthCovIn + stirrupBar.diameterIn + botBar.diameterIn
+      const wallLapIn = isFiniteNumber(gb.wallStarterLapIntoWallIn) ? gb.wallStarterLapIntoWallIn : 30
+      const dowelLenFt = (Math.max(4, depthIn - bottomClearIn) + wallLapIn + dowelBar.hook90TailIn) / 12
       rebarLbsWallStarterDowels += dowelCount * dowelLenFt * dowelBar.weightLbPerFt
     }
   }
