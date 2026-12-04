@@ -4,6 +4,13 @@
  * Framework-free: zero React, Three.js, or `@pascal-app/*` imports.
  */
 
+import {
+  type BomCostScope,
+  type PascalBomFragment,
+  type PascalBomLine,
+  createBomLine,
+} from '@kruschdev/pascal-mep-kernel/bom'
+import type { DeepFoundationBomSummary } from './deep-foundation'
 import { resolveWallHeightM } from './openings'
 import { resolveBeamCatalogEntry, resolveColumnCatalogEntry } from './sizing'
 import {
@@ -64,12 +71,27 @@ function slugSku(label: string): string {
     .slice(0, 28)
 }
 
+function fnv1aHex4(text: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return ((h >>> 0) & 0xffff).toString(16).padStart(4, '0').toUpperCase()
+}
+
+function makeMemberSkuSuffix(resolvedId: string, resolvedDes: string, normDes: string, bucketKey: string): string {
+  if (normDes === resolvedDes) return slugSku(resolvedId || normDes)
+  const raw = `${slugSku(resolvedId)}-${slugSku(normDes)}`
+  return raw.length <= 28 ? raw : `${raw.slice(0, 23)}-${fnv1aHex4(bucketKey)}`
+}
+
 function escapeMd(text: string): string {
   return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
 }
 
 function csvCell(text: string): string {
-  const safe = /^(?:[\t\r\n]|\s*[=+\-@])/.test(text) ? `'${text}` : text
+  const safe = /^[\s]*[=+\-@\t\r\n|]/.test(text) ? `'${text}` : text
   return `"${safe.replace(/"/g, '""')}"`
 }
 
@@ -188,8 +210,8 @@ export function generateStructuralBom(
     })
   }
 
-  // 2. Engineered Wood, Glulam, PSL, Flitch & Steel Beams (unique SKU per designation)
-  const beamTotals = new Map<string, { sku: string; lf: number; costPerLf: number }>()
+  // 2. Engineered Wood, Glulam, PSL, Flitch & Steel Beams (unique SKU per resolved catalog entry + designation)
+  const beamTotals = new Map<string, { des: string; sku: string; lf: number; costPerLf: number }>()
   for (const b of beams) {
     const hasCoords = Array.isArray(b.start) && b.start.length >= 2 && Array.isArray(b.end) && b.end.length >= 2
     const rawLenM = safePosNum(
@@ -207,18 +229,22 @@ export function generateStructuralBom(
       plyCount: typeof b.plyCount === 'number' ? b.plyCount : undefined,
     })
     const des = typeof b.designation === 'string' && b.designation.trim() ? b.designation : resolved.designation
-    const prev = beamTotals.get(des)
-    beamTotals.set(des, {
-      sku: `BEAM-${slugSku(resolved.id || des)}`,
+    const bucketKey = `${resolved.id}|${des}`
+    const normDes = des.trim()
+    const skuSuffix = makeMemberSkuSuffix(resolved.id, resolved.designation, normDes, bucketKey)
+    const prev = beamTotals.get(bucketKey)
+    beamTotals.set(bucketKey, {
+      des,
+      sku: `BEAM-${skuSuffix}`,
       lf: (prev?.lf ?? 0) + lf,
       costPerLf: resolved.costPerLfUsd,
     })
   }
-  for (const [des, info] of beamTotals.entries()) {
+  for (const [, info] of beamTotals.entries()) {
     items.push({
       category: 'Engineered Wood & Steel Beams',
       sku: info.sku,
-      description: des,
+      description: info.des,
       quantity: info.lf,
       unit: 'lf',
       unitCostUsd: info.costPerLf,
@@ -227,9 +253,9 @@ export function generateStructuralBom(
     })
   }
 
-  // 3. Columns & Concrete Pad Footings (unique SKU per column designation)
+  // 3. Columns & Concrete Pad Footings (unique SKU per resolved catalog entry + designation)
   let totalConcreteCy = 0
-  const colTotals = new Map<string, { sku: string; lf: number; costPerLf: number }>()
+  const colTotals = new Map<string, { des: string; sku: string; lf: number; costPerLf: number }>()
   for (const c of columns) {
     const lf = Math.max(4, Math.ceil(safePosNum(c.heightM, 2.7432) * METERS_TO_FEET))
     const resolved = resolveColumnCatalogEntry({
@@ -239,9 +265,13 @@ export function generateStructuralBom(
       depthIn: typeof c.depthIn === 'number' ? c.depthIn : undefined,
     })
     const des = typeof c.designation === 'string' && c.designation.trim() ? c.designation : resolved.designation
-    const prev = colTotals.get(des)
-    colTotals.set(des, {
-      sku: `COL-${slugSku(resolved.id || des)}`,
+    const bucketKey = `${resolved.id}|${des}`
+    const normDes = des.trim()
+    const skuSuffix = makeMemberSkuSuffix(resolved.id, resolved.designation, normDes, bucketKey)
+    const prev = colTotals.get(bucketKey)
+    colTotals.set(bucketKey, {
+      des,
+      sku: `COL-${skuSuffix}`,
       lf: (prev?.lf ?? 0) + lf,
       costPerLf: resolved.costPerLfUsd,
     })
@@ -252,11 +282,11 @@ export function generateStructuralBom(
       totalConcreteCy += ((fw / 12) * (fw / 12) * (fd / 12)) / 27
     }
   }
-  for (const [des, info] of colTotals.entries()) {
+  for (const [, info] of colTotals.entries()) {
     items.push({
       category: 'Columns & Concrete Footings',
       sku: info.sku,
-      description: des,
+      description: info.des,
       quantity: info.lf,
       unit: 'lf',
       unitCostUsd: info.costPerLf,
@@ -387,4 +417,144 @@ export function generateStructuralBom(
     csv: csvLines.join('\n'),
     markdown: mdLines.join('\n'),
   }
+}
+
+function resolveStructuralScopeAndCsi(item: StructuralBomLineItem): {
+  readonly costScope: BomCostScope
+  readonly csiMasterFormat?: string
+} {
+  if (item.category === 'Framing Lumber') return { costScope: 'rough-in', csiMasterFormat: '06 11 00' }
+  if (item.category === 'Engineered Wood & Steel Beams') {
+    const isSteel = /\b(?:w\d+x\d+(?:\.\d+)?|steel|hss(?:\b|\d)|wide[\s-]*flange)\b/i.test(
+      `${item.sku} ${item.description}`,
+    )
+    return { costScope: 'assembly', csiMasterFormat: isSteel ? '05 12 00' : '06 17 00' }
+  }
+  if (item.category === 'Columns & Concrete Footings') {
+    const text = `${item.sku} ${item.description}`
+    if (/\b(?:concrete|footing|pier|sonotube)\b/i.test(text)) return { costScope: 'assembly', csiMasterFormat: '03 30 00' }
+    if (/\b(?:w\d+x\d+(?:\.\d+)?|steel|hss(?:\b|\d)|pipe|lally|wide[\s-]*flange)\b/i.test(text)) {
+      return { costScope: 'assembly', csiMasterFormat: '05 12 00' }
+    }
+    const isEngineeredWood = /\b(?:psl|lvl|lsl|glulam|parallam)\b/i.test(text)
+    return { costScope: 'assembly', csiMasterFormat: isEngineeredWood ? '06 17 00' : '06 11 00' }
+  }
+  if (item.category === 'Connectors & Fasteners') return { costScope: 'consumable', csiMasterFormat: '06 05 23' }
+  return { costScope: 'rough-in', csiMasterFormat: '07 84 00' }
+}
+
+/**
+ * Convert a `StructuralBomSummary` (and optional `DeepFoundationBomSummary`) into a canonical
+ * `@kruschdev/pascal-mep-kernel/bom` fragment (`pascal-bom/1.x`).
+ */
+export function toStructuralPascalBom(
+  bom: StructuralBomSummary,
+  deepFoundation?: DeepFoundationBomSummary,
+): PascalBomFragment {
+  const lines: PascalBomLine[] = bom.items.map((item) => {
+    const meta = resolveStructuralScopeAndCsi(item)
+    return createBomLine({
+      sourcePlugin: 'pascal-plugin-structural',
+      trade: 'structural',
+      category: item.category,
+      costScope: meta.costScope,
+      ...(meta.csiMasterFormat ? { csiMasterFormat: meta.csiMasterFormat } : {}),
+      sku: item.sku,
+      name: item.description,
+      codeRef: item.codeRef,
+      quantity: item.quantity,
+      unit: item.unit,
+      unitMaterialUsd: item.unitCostUsd,
+      extendedMaterialUsd: item.extendedCostUsd,
+    })
+  })
+
+  if (deepFoundation && deepFoundation.totalDeepFoundationUsd > 0) {
+    if (deepFoundation.drillingAndSpoilsUsd > 0 && deepFoundation.totalDrilledLinearFt > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Deep Foundation Caissons',
+          costScope: 'service',
+          csiMasterFormat: '31 63 29',
+          uniFormat: 'A1020',
+          sku: 'STR-DF-CAISSON-DRILL',
+          name: `Drilled Friction Caissons & Spoils Removal (${deepFoundation.caissonCount} shafts)`,
+          quantity: deepFoundation.totalDrilledLinearFt,
+          unit: 'lf',
+          unitEquipmentUsd: round2(deepFoundation.drillingAndSpoilsUsd / deepFoundation.totalDrilledLinearFt),
+          extendedEquipmentUsd: deepFoundation.drillingAndSpoilsUsd,
+        }),
+      )
+    }
+    if (deepFoundation.concreteAndPumpUsd > 0 && deepFoundation.concreteCuYdTotal > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Deep Foundation Concrete',
+          costScope: 'assembly',
+          csiMasterFormat: '03 30 00',
+          uniFormat: 'A1020',
+          sku: 'STR-DF-CONCRETE',
+          name: `Structural Caisson & Grade-Beam Concrete + Pump (${deepFoundation.gradeBeamCount} beams)`,
+          quantity: deepFoundation.concreteCuYdTotal,
+          unit: 'cy',
+          unitMaterialUsd: round2(deepFoundation.concreteAndPumpUsd / deepFoundation.concreteCuYdTotal),
+          extendedMaterialUsd: deepFoundation.concreteAndPumpUsd,
+        }),
+      )
+    }
+    if (deepFoundation.rebarFabricatedTiedUsd > 0 && deepFoundation.rebarLbsTotal > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Deep Foundation Rebar',
+          costScope: 'assembly',
+          csiMasterFormat: '03 21 00',
+          uniFormat: 'A1020',
+          sku: 'STR-DF-REBAR',
+          name: 'Fabricated & Tied ASTM A706 Rebar Cages, Stirrups & Dowels',
+          quantity: deepFoundation.rebarLbsTotal,
+          unit: 'lb',
+          unitMaterialUsd: round2(deepFoundation.rebarFabricatedTiedUsd / deepFoundation.rebarLbsTotal),
+          extendedMaterialUsd: deepFoundation.rebarFabricatedTiedUsd,
+        }),
+      )
+    }
+    if (deepFoundation.deputySpecialInspectionUsd > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Special Inspection',
+          costScope: 'service',
+          csiMasterFormat: '01 45 29',
+          uniFormat: 'A1020',
+          sku: 'STR-DF-INSPECTION',
+          name: 'Deputy Special Inspection (Caissons, Rebar & Concrete Cylinders)',
+          quantity: 1,
+          unit: 'ls',
+          unitEquipmentUsd: round2(deepFoundation.deputySpecialInspectionUsd),
+          extendedEquipmentUsd: deepFoundation.deputySpecialInspectionUsd,
+        }),
+      )
+    }
+  }
+
+  return {
+    plugin: 'pascal-plugin-structural',
+    pluginVersion: '0.3.0',
+    laborIncluded: false,
+    lines,
+  }
+}
+
+export function buildStructuralPascalBom(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  deepFoundation?: DeepFoundationBomSummary,
+): PascalBomFragment {
+  return toStructuralPascalBom(generateStructuralBom(nodes), deepFoundation)
 }
