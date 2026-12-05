@@ -46,6 +46,7 @@ export type StructuralBomLineItem = {
   unitCostUsd: number
   extendedCostUsd: number
   codeRef?: string
+  nodeIds?: string[]
 }
 
 export type StructuralBomSummary = {
@@ -125,6 +126,14 @@ const FIRESTOP_MATERIAL_MULTIPLIER: Record<FirestopMaterial, number> = {
   'intumescent-collar': 1.8,
 }
 
+function appendNodeId(existing: string[] | undefined, rawId: unknown): string[] {
+  const list = existing ? [...existing] : []
+  if (typeof rawId === 'string' && rawId.length > 0 && !list.includes(rawId)) {
+    list.push(rawId)
+  }
+  return list
+}
+
 export function generateStructuralBom(
   nodes: Readonly<Record<string, SceneNodeLike>>,
 ): StructuralBomSummary {
@@ -149,8 +158,8 @@ export function generateStructuralBom(
   }
 
   // 1. Wall Framing Lumber (Studs grouped by size + stock length + species; 2x4 vs 2x6 plates separated)
-  const studBuckets = new Map<string, { size: '2x4' | '2x6'; stockFt: 8 | 9 | 10 | 12 | 14 | 16; species: LumberSpecies; spacingIn: number; qty: number }>()
-  const plateBuckets = new Map<string, { size: '2x4' | '2x6'; species: LumberSpecies; lf: number }>()
+  const studBuckets = new Map<string, { size: '2x4' | '2x6'; stockFt: 8 | 9 | 10 | 12 | 14 | 16; species: LumberSpecies; spacingIn: number; qty: number; nodeIds: string[] }>()
+  const plateBuckets = new Map<string, { size: '2x4' | '2x6'; species: LumberSpecies; lf: number; nodeIds: string[] }>()
 
   for (const w of walls) {
     const asm = assemblyForNode(w)
@@ -174,11 +183,23 @@ export function generateStructuralBom(
 
     const sKey = `${sz}|${stockFt}|${species}|${spacingIn}`
     const prevS = studBuckets.get(sKey)
-    studBuckets.set(sKey, { size: sz, stockFt, species, spacingIn, qty: (prevS?.qty ?? 0) + studCount })
+    studBuckets.set(sKey, {
+      size: sz,
+      stockFt,
+      species,
+      spacingIn,
+      qty: (prevS?.qty ?? 0) + studCount,
+      nodeIds: appendNodeId(prevS?.nodeIds, w.id),
+    })
 
     const pKey = `${sz}|${species}`
     const prevP = plateBuckets.get(pKey)
-    plateBuckets.set(pKey, { size: sz, species, lf: (prevP?.lf ?? 0) + lenFt * 3.1 }) // 3 plates + 10% lap/waste
+    plateBuckets.set(pKey, {
+      size: sz,
+      species,
+      lf: (prevP?.lf ?? 0) + lenFt * 3.1, // 3 plates + 10% lap/waste
+      nodeIds: appendNodeId(prevP?.nodeIds, w.id),
+    })
   }
 
   for (const b of studBuckets.values()) {
@@ -194,6 +215,7 @@ export function generateStructuralBom(
       unitCostUsd: unitCost,
       extendedCostUsd: round2(b.qty * unitCost),
       codeRef: 'IRC R602.3(5)',
+      ...(b.nodeIds.length > 0 ? { nodeIds: b.nodeIds } : {}),
     })
   }
   for (const p of plateBuckets.values()) {
@@ -209,11 +231,12 @@ export function generateStructuralBom(
       unitCostUsd: unitCost,
       extendedCostUsd: round2(lf * unitCost),
       codeRef: 'IRC R602.3.2 / R317.1',
+      ...(p.nodeIds.length > 0 ? { nodeIds: p.nodeIds } : {}),
     })
   }
 
   // 2. Engineered Wood, Glulam, PSL, Flitch & Steel Beams (unique SKU per resolved catalog entry + designation)
-  const beamTotals = new Map<string, { des: string; sku: string; lf: number; costPerLf: number }>()
+  const beamTotals = new Map<string, { des: string; sku: string; lf: number; costPerLf: number; nodeIds: string[] }>()
   for (const b of beams) {
     const hasCoords = Array.isArray(b.start) && b.start.length >= 2 && Array.isArray(b.end) && b.end.length >= 2
     const rawLenM = safePosNum(
@@ -240,6 +263,7 @@ export function generateStructuralBom(
       sku: `BEAM-${skuSuffix}`,
       lf: (prev?.lf ?? 0) + lf,
       costPerLf: resolved.costPerLfUsd,
+      nodeIds: appendNodeId(prev?.nodeIds, b.id),
     })
   }
   for (const [, info] of beamTotals.entries()) {
@@ -252,12 +276,14 @@ export function generateStructuralBom(
       unitCostUsd: info.costPerLf,
       extendedCostUsd: round2(info.lf * info.costPerLf),
       codeRef: 'AWC NDS / IRC R602.7',
+      ...(info.nodeIds.length > 0 ? { nodeIds: info.nodeIds } : {}),
     })
   }
 
   // 3. Columns & Concrete Pad Footings (unique SKU per resolved catalog entry + designation)
   let totalConcreteCy = 0
-  const colTotals = new Map<string, { des: string; sku: string; lf: number; costPerLf: number }>()
+  let concreteFootingNodeIds: string[] = []
+  const colTotals = new Map<string, { des: string; sku: string; lf: number; costPerLf: number; nodeIds: string[] }>()
   for (const c of columns) {
     const lf = Math.max(4, Math.ceil(safePosNum(c.heightM, 2.7432) * METERS_TO_FEET))
     const resolved = resolveColumnCatalogEntry({
@@ -276,12 +302,14 @@ export function generateStructuralBom(
       sku: `COL-${skuSuffix}`,
       lf: (prev?.lf ?? 0) + lf,
       costPerLf: resolved.costPerLfUsd,
+      nodeIds: appendNodeId(prev?.nodeIds, c.id),
     })
 
     const fw = safePosNum(c.footingWidthIn, 0)
     const fd = safePosNum(c.footingDepthIn, 0)
     if (fw > 0 && fd > 0) {
       totalConcreteCy += ((fw / 12) * (fw / 12) * (fd / 12)) / 27
+      concreteFootingNodeIds = appendNodeId(concreteFootingNodeIds, c.id)
     }
   }
   for (const [, info] of colTotals.entries()) {
@@ -294,6 +322,7 @@ export function generateStructuralBom(
       unitCostUsd: info.costPerLf,
       extendedCostUsd: round2(info.lf * info.costPerLf),
       codeRef: 'AWC NDS 3.7',
+      ...(info.nodeIds.length > 0 ? { nodeIds: info.nodeIds } : {}),
     })
   }
   if (totalConcreteCy > 0) {
@@ -307,35 +336,41 @@ export function generateStructuralBom(
       unitCostUsd: 185.0,
       extendedCostUsd: round2(cy * 185.0),
       codeRef: 'IRC R403.1',
+      ...(concreteFootingNodeIds.length > 0 ? { nodeIds: concreteFootingNodeIds } : {}),
     })
   }
 
   // 4. Simpson-Class Connectors & Hardware (grouped by exact SKU, NaN-safe)
-  const conTotals = new Map<string, number>()
+  const conTotals = new Map<string, { qty: number; nodeIds: string[] }>()
   for (const c of connectors) {
     const rawSku = typeof c.sku === 'string' && c.sku.trim() ? c.sku.trim() : 'H2.5A'
     const cat = getConnectorBySku(rawSku)
     const sku = cat?.sku ?? rawSku
     const qty = Math.max(1, Math.round(safePosNum(c.quantity, 1)))
-    conTotals.set(sku, (conTotals.get(sku) ?? 0) + qty)
+    const prev = conTotals.get(sku)
+    conTotals.set(sku, {
+      qty: (prev?.qty ?? 0) + qty,
+      nodeIds: appendNodeId(prev?.nodeIds, c.id),
+    })
   }
-  for (const [sku, qty] of conTotals.entries()) {
+  for (const [sku, info] of conTotals.entries()) {
     const cat = getConnectorBySku(sku)
     const unitCost = cat?.unitCostUsd ?? 5.0
     items.push({
       category: 'Connectors & Fasteners',
       sku,
       description: cat ? `${cat.name} [${cat.fastenerSpec}]` : sku,
-      quantity: qty,
+      quantity: info.qty,
       unit: 'ea',
       unitCostUsd: unitCost,
-      extendedCostUsd: round2(qty * unitCost),
+      extendedCostUsd: round2(info.qty * unitCost),
       codeRef: cat?.codeRef ?? 'IRC R802.11',
+      ...(info.nodeIds.length > 0 ? { nodeIds: info.nodeIds } : {}),
     })
   }
 
   // 5. Fire Blocking & Draftstopping (guarded kind lookup, material-specific pricing, honors f.quantity on 'ea')
-  const fsTotals = new Map<string, { kind: FirestopKind; mat: FirestopMaterial; qty: number }>()
+  const fsTotals = new Map<string, { kind: FirestopKind; mat: FirestopMaterial; qty: number; nodeIds: string[] }>()
   for (const f of firestops) {
     const rawKind = typeof f.firestopKind === 'string' && hasOwn(FIRESTOP_RULES, f.firestopKind)
       ? (f.firestopKind as FirestopKind)
@@ -362,7 +397,12 @@ export function generateStructuralBom(
           : Math.ceil(lenFt)
     const key = `${rawKind}|${mat}`
     const prev = fsTotals.get(key)
-    fsTotals.set(key, { kind: rawKind, mat, qty: (prev?.qty ?? 0) + qty })
+    fsTotals.set(key, {
+      kind: rawKind,
+      mat,
+      qty: (prev?.qty ?? 0) + qty,
+      nodeIds: appendNodeId(prev?.nodeIds, f.id),
+    })
   }
   for (const info of fsTotals.values()) {
     const rule = FIRESTOP_RULES[info.kind]
@@ -376,6 +416,7 @@ export function generateStructuralBom(
       unitCostUsd: unitCost,
       extendedCostUsd: round2(info.qty * unitCost),
       codeRef: rule.codeRef,
+      ...(info.nodeIds.length > 0 ? { nodeIds: info.nodeIds } : {}),
     })
   }
 
@@ -468,6 +509,7 @@ export function toStructuralPascalBom(
       unit: item.unit,
       unitMaterialUsd: item.unitCostUsd,
       extendedMaterialUsd: item.extendedCostUsd,
+      ...(item.nodeIds && item.nodeIds.length > 0 ? { nodeIds: item.nodeIds } : {}),
     })
   })
 
