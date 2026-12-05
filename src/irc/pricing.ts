@@ -9,6 +9,8 @@ import {
   type PascalBomFragment,
   type PascalBomLine,
   createBomLine,
+  applyCallerInjectedPartsToFragment,
+  type CallerInjectedPart,
 } from '@kruschdev/pascal-mep-kernel/bom'
 import type { DeepFoundationBomSummary } from './deep-foundation'
 import { resolveWallHeightM } from './openings'
@@ -552,9 +554,17 @@ export function toStructuralPascalBom(
   }
 }
 
+export interface PascalBomBuildOptions {
+  readonly injectedParts?: readonly CallerInjectedPart[]
+}
+
 export function buildStructuralPascalBom(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   deepFoundation?: DeepFoundationBomSummary,
+  bomOptions: PascalBomBuildOptions = {},
 ): PascalBomFragment {
-  return toStructuralPascalBom(generateStructuralBom(nodes), deepFoundation)
+  const fragment = toStructuralPascalBom(generateStructuralBom(nodes), deepFoundation)
+  return Array.isArray(bomOptions.injectedParts) && bomOptions.injectedParts.length > 0
+    ? applyCallerInjectedPartsToFragment(fragment, bomOptions.injectedParts)
+    : fragment
 }
