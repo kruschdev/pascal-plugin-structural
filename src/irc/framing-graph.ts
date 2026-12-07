@@ -216,12 +216,31 @@ export interface FramingCrawlspaceGirderSpec {
   readonly footingY?: number
 }
 
+export interface FramingSpatialGraphValley {
+  readonly start: FramingVec3
+  readonly end: FramingVec3
+  readonly facetIdA?: string
+  readonly facetIdB?: string
+}
+
+export interface FramingSpatialGraphFootprintLevel {
+  readonly polyXZ: readonly (readonly [number, number])[]
+  readonly eaveY: number
+}
+
+export interface FramingSpatialGraphInput {
+  readonly footprintLevels?: readonly FramingSpatialGraphFootprintLevel[]
+  readonly valleySegments?: readonly FramingSpatialGraphValley[]
+  readonly autoHoldDownCorners?: boolean
+}
+
 export interface CompileFramingGraphOptions {
   readonly getLevelY?: (node: Record<string, any>) => number
   readonly crawlspaceGirders?: readonly FramingCrawlspaceGirderSpec[]
   readonly holdDownCorners?: readonly [number, number][]
   readonly isFramedFloorSlab?: (slab: Record<string, any>) => boolean
   readonly ocSpacingM?: number
+  readonly spatialGraph?: FramingSpatialGraphInput
 }
 
 export interface VaultClearanceIntrusion {
@@ -2197,8 +2216,9 @@ export function compileStructuralFramingGraph(
     }
 
     for (const [ya, yb] of intervals) {
+      const isCripple = ya > yBot + 1e-4 || yb < yTop - 1e-4
       addSegMember({
-        role: 'gable-stud',
+        role: isCripple ? 'wall-cripple' : 'gable-stud',
         system,
         visualBucket: 'stud-rafter',
         materialClass,
@@ -2213,6 +2233,426 @@ export function compileStructuralFramingGraph(
     }
   }
 
+  type GableWallStudCandidate = {
+    readonly u: number
+    readonly baseY: number
+    readonly topY: number
+  }
+
+  type FramedGableWallSpec = {
+    readonly sourceNodeId: string
+    readonly system: FramingSystemGroup
+    readonly materialClass: FramingMaterialClass
+    readonly nominalSize: string
+    readonly studWidthM: number
+    readonly studDepthM: number
+    readonly wallPtToWorld: (u: number, y: number) => FramingVec3
+    readonly uMinBound: number
+    readonly uMaxBound: number
+    readonly baseYAtU: (u: number) => number
+    readonly topYAtU: (u: number) => number
+    readonly studs: ReadonlyArray<GableWallStudCandidate>
+    readonly codeRef?: string
+    readonly vaultId?: string
+  }
+
+  type GableWallDuctRect = {
+    uMin: number
+    uMax: number
+    yMin: number
+    yMax: number
+  }
+
+  // Wall-level framed HVAC duct chase openings for any gable wall plane (IRC R602.7):
+  // merges duct/plenum penetrations, ensures uncut flanking king studs, emits horizontal
+  // 2x4 headers & sills, trims interior studs into squarely seated cripples, and wires BEARS_ON edges.
+  const emitFramedGableWallStuds = (spec: FramedGableWallSpec): void => {
+    const {
+      sourceNodeId,
+      system,
+      materialClass,
+      nominalSize,
+      studWidthM: studWidth,
+      studDepthM: studDepth,
+      wallPtToWorld,
+      uMinBound,
+      uMaxBound,
+      baseYAtU,
+      topYAtU,
+      studs,
+      codeRef,
+      vaultId,
+    } = spec
+    if (studs.length === 0) return
+
+    const pZero = wallPtToWorld(0, 0)
+    const pOne = wallPtToWorld(1, 0)
+    const originX = pZero[0]
+    const originZ = pZero[2]
+    const rawAx = pOne[0] - pZero[0]
+    const rawAz = pOne[2] - pZero[2]
+    const axisLen = Math.hypot(rawAx, rawAz)
+    if (axisLen < 1e-6) return
+    const axisUnitX = rawAx / axisLen
+    const axisUnitZ = rawAz / axisLen
+
+    const sortedStuds = studs
+      .filter((s) => s.topY - s.baseY >= 0.08)
+      .map((s) => {
+        const wPt = wallPtToWorld(s.u, s.baseY)
+        return { u: s.u, x: wPt[0], z: wPt[2], baseY: s.baseY, topY: s.topY }
+      })
+      .filter((s) => !isInteriorToOtherPitchedRoof(sourceNodeId, s.x, s.z, s.baseY, s.topY))
+      .sort((a, b) => a.u - b.u)
+    if (sortedStuds.length === 0) return
+
+    const uWallMin = Math.min(uMinBound, sortedStuds[0]!.u)
+    const uWallMax = Math.max(uMaxBound, sortedStuds[sortedStuds.length - 1]!.u)
+    const wallYMin = Math.min(...sortedStuds.map((s) => s.baseY))
+    const wallYMax = Math.max(...sortedStuds.map((s) => s.topY))
+
+    const normX = -axisUnitZ
+    const normZ = axisUnitX
+    const padPerp = studDepth / 2 + 0.035
+    const padU = studWidth / 2 + 0.035
+    const padY = 0.04
+    const rawRects: GableWallDuctRect[] = []
+
+    const hvacSegs = (hvacGeometry as any)?.segments as Array<any> | undefined
+    if (hvacSegs && hvacSegs.length > 0) {
+      for (const dSeg of hvacSegs) {
+        const sx = dSeg.start[0] as number
+        const sy = dSeg.start[1] as number
+        const sz = dSeg.start[2] as number
+        const ex = dSeg.end[0] as number
+        const ey = dSeg.end[1] as number
+        const ez = dSeg.end[2] as number
+        const hw = Math.max(0.02, finiteOr(dSeg.halfWidthM, 0.1))
+        const hh = Math.max(0.02, finiteOr(dSeg.halfHeightM, 0.1))
+
+        const p0 = (sx - originX) * normX + (sz - originZ) * normZ
+        const p1 = (ex - originX) * normX + (ez - originZ) * normZ
+        const u0 = (sx - originX) * axisUnitX + (sz - originZ) * axisUnitZ
+        const u1 = (ex - originX) * axisUnitX + (ez - originZ) * axisUnitZ
+        const reachPerp = hw + padPerp
+
+        let tMin = 0
+        let tMax = 1
+        const dp = p1 - p0
+        if (Math.abs(dp) < 1e-6) {
+          if (Math.abs(p0) > reachPerp) continue
+        } else {
+          const ta = (-reachPerp - p0) / dp
+          const tb = (reachPerp - p0) / dp
+          tMin = Math.max(0, Math.min(ta, tb))
+          tMax = Math.min(1, Math.max(ta, tb))
+          if (tMin > tMax) continue
+        }
+
+        const ua = u0 + (u1 - u0) * tMin
+        const ub = u0 + (u1 - u0) * tMax
+        const ya = sy + (ey - sy) * tMin
+        const yb = sy + (ey - sy) * tMax
+        const uMin = Math.min(ua, ub) - hw - padU
+        const uMax = Math.max(ua, ub) + hw + padU
+        const yMin = Math.min(ya, yb) - hh - padY
+        const yMax = Math.max(ya, yb) + hh + padY
+        if (uMax < uWallMin - 0.02 || uMin > uWallMax + 0.02) continue
+        if (yMax <= wallYMin + 0.02 || yMin >= wallYMax - 0.02) continue
+        rawRects.push({ uMin, uMax, yMin, yMax })
+      }
+    }
+
+    const hvacPlenums = ((hvacGeometry as any)?.plenums ?? (hvacGeometry as any)?.boxes) as Array<any> | undefined
+    if (hvacPlenums && hvacPlenums.length > 0) {
+      for (const box of hvacPlenums) {
+        const aabb = box.aabb ?? box
+        if (
+          typeof aabb?.minX !== 'number' ||
+          typeof aabb?.maxX !== 'number' ||
+          typeof aabb?.minY !== 'number' ||
+          typeof aabb?.maxY !== 'number' ||
+          typeof aabb?.minZ !== 'number' ||
+          typeof aabb?.maxZ !== 'number'
+        ) {
+          continue
+        }
+        const corners: Array<[number, number]> = [
+          [aabb.minX, aabb.minZ],
+          [aabb.minX, aabb.maxZ],
+          [aabb.maxX, aabb.minZ],
+          [aabb.maxX, aabb.maxZ],
+        ]
+        let pMin = Infinity
+        let pMax = -Infinity
+        let uMin = Infinity
+        let uMax = -Infinity
+        for (const [cx, cz] of corners) {
+          const p = (cx - originX) * normX + (cz - originZ) * normZ
+          const u = (cx - originX) * axisUnitX + (cz - originZ) * axisUnitZ
+          if (p < pMin) pMin = p
+          if (p > pMax) pMax = p
+          if (u < uMin) uMin = u
+          if (u > uMax) uMax = u
+        }
+        if (pMax < -padPerp || pMin > padPerp) continue
+        uMin -= padU
+        uMax += padU
+        const yMin = aabb.minY - padY
+        const yMax = aabb.maxY + padY
+        if (uMax < uWallMin - 0.02 || uMin > uWallMax + 0.02) continue
+        if (yMax <= wallYMin + 0.02 || yMin >= wallYMax - 0.02) continue
+        rawRects.push({ uMin, uMax, yMin, yMax })
+      }
+    }
+
+    const mergedOps: GableWallDuctRect[] = rawRects.map((r) => ({ ...r }))
+    let didMerge = true
+    while (didMerge) {
+      didMerge = false
+      for (let i = 0; i < mergedOps.length; i++) {
+        for (let j = i + 1; j < mergedOps.length; j++) {
+          const a = mergedOps[i]!
+          const b = mergedOps[j]!
+          const uGap = Math.max(a.uMin, b.uMin) - Math.min(a.uMax, b.uMax)
+          const yGap = Math.max(a.yMin, b.yMin) - Math.min(a.yMax, b.yMax)
+          if (uGap <= OC + 0.08 && yGap <= 0.12) {
+            a.uMin = Math.min(a.uMin, b.uMin)
+            a.uMax = Math.max(a.uMax, b.uMax)
+            a.yMin = Math.min(a.yMin, b.yMin)
+            a.yMax = Math.max(a.yMax, b.yMax)
+            mergedOps.splice(j, 1)
+            didMerge = true
+            break
+          }
+        }
+        if (didMerge) break
+      }
+    }
+
+    const activeOps = mergedOps.filter((op) =>
+      sortedStuds.some(
+        (s) => s.u > op.uMin && s.u < op.uMax && op.yMax > s.baseY + 0.01 && op.yMin < s.topY - 0.01,
+      ),
+    )
+
+    if (activeOps.length === 0) {
+      for (const s of sortedStuds) {
+        addSegMember({
+          role: 'gable-stud',
+          system,
+          visualBucket: 'stud-rafter',
+          materialClass,
+          nominalSize,
+          start: [s.x, s.baseY, s.z],
+          end: [s.x, s.topY, s.z],
+          widthM: studWidth,
+          depthM: studDepth,
+          sourceNodeId,
+          vaultId,
+          codeRef,
+        })
+      }
+      return
+    }
+
+    const isUncutU = (u: number): boolean => !activeOps.some((o) => u > o.uMin && u < o.uMax)
+
+    type OpKingPlan = {
+      op: GableWallDuctRect
+      leftU: number | null
+      rightU: number | null
+      leftSillU: number | null
+      rightSillU: number | null
+    }
+    const opPlans: OpKingPlan[] = []
+
+    const ensureKingAt = (targetU: number, dir: -1 | 1, minTopY: number): number | null => {
+      let bestExisting: { u: number; x: number; z: number; baseY: number; topY: number } | null = null
+      for (const s of sortedStuds) {
+        if (dir < 0 && s.u > targetU + 1e-4) continue
+        if (dir > 0 && s.u < targetU - 1e-4) continue
+        if (!isUncutU(s.u) || s.topY <= minTopY) continue
+        if (!bestExisting || Math.abs(s.u - targetU) < Math.abs(bestExisting.u - targetU)) {
+          bestExisting = s
+        }
+      }
+      if (bestExisting && Math.abs(bestExisting.u - targetU) <= OC + 0.12) {
+        return bestExisting.u
+      }
+      const clampedU = Math.max(uWallMin, Math.min(uWallMax, targetU))
+      if (!isUncutU(clampedU)) return bestExisting ? bestExisting.u : null
+      const bY = baseYAtU(clampedU)
+      const tY = topYAtU(clampedU)
+      if (tY <= minTopY || tY - bY < 0.08) {
+        return bestExisting ? bestExisting.u : null
+      }
+      const wPt = wallPtToWorld(clampedU, bY)
+      if (isInteriorToOtherPitchedRoof(sourceNodeId, wPt[0], wPt[2], bY, tY)) {
+        return bestExisting ? bestExisting.u : null
+      }
+      sortedStuds.push({ u: clampedU, x: wPt[0], z: wPt[2], baseY: bY, topY: tY })
+      sortedStuds.sort((a, b) => a.u - b.u)
+      return clampedU
+    }
+
+    for (const op of activeOps) {
+      const reqTopY = op.yMax + 0.06
+      const leftU = ensureKingAt(op.uMin - 0.02, -1, reqTopY)
+      const rightU = ensureKingAt(op.uMax + 0.02, 1, reqTopY)
+      const leftSillU = leftU ?? ensureKingAt(op.uMin - 0.02, -1, op.yMin + 0.02)
+      const rightSillU = rightU ?? ensureKingAt(op.uMax + 0.02, 1, op.yMin + 0.02)
+      opPlans.push({ op, leftU, rightU, leftSillU, rightSillU })
+    }
+
+    const uncutStudIdByU = new Map<number, string>()
+    const findKingIdNear = (u: number | null): string | null => {
+      if (u === null) return null
+      for (const [ku, kid] of uncutStudIdByU.entries()) {
+        if (Math.abs(ku - u) < 1e-3) return kid
+      }
+      return null
+    }
+
+    for (const s of sortedStuds) {
+      if (!isUncutU(s.u)) continue
+      const sid = addSegMember({
+        role: 'gable-stud',
+        system,
+        visualBucket: 'stud-rafter',
+        materialClass,
+        nominalSize,
+        start: [s.x, s.baseY, s.z],
+        end: [s.x, s.topY, s.z],
+        widthM: studWidth,
+        depthM: studDepth,
+        sourceNodeId,
+        vaultId,
+        codeRef,
+      })
+      if (sid) uncutStudIdByU.set(s.u, sid)
+    }
+
+    const plateThickness = 0.038
+    for (const plan of opPlans) {
+      const { op, leftU, rightU, leftSillU, rightSillU } = plan
+      const cutStuds = sortedStuds.filter((s) => s.u > op.uMin && s.u < op.uMax)
+      if (cutStuds.length === 0) continue
+
+      const hdrTopY = op.yMax + plateThickness
+      const sillBotY = op.yMin - plateThickness
+
+      const spanLeftU =
+        leftU ?? Math.max(uWallMin, cutStuds[0]!.u - studWidth / 2)
+      const spanRightU =
+        rightU ?? Math.min(uWallMax, cutStuds[cutStuds.length - 1]!.u + studWidth / 2)
+      const sillSpanLeftU =
+        leftSillU ?? Math.max(uWallMin, cutStuds[0]!.u - studWidth / 2)
+      const sillSpanRightU =
+        rightSillU ?? Math.min(uWallMax, cutStuds[cutStuds.length - 1]!.u + studWidth / 2)
+
+      const upperCripples = cutStuds.filter((s) => s.topY - hdrTopY >= 0.06)
+      const lowerCripples = cutStuds.filter(
+        (s) => op.yMin > s.baseY + 0.08 && sillBotY - s.baseY >= 0.04,
+      )
+
+      const leftKingId = findKingIdNear(leftU)
+      const rightKingId = findKingIdNear(rightU)
+      const leftSillKingId = findKingIdNear(leftSillU)
+      const rightSillKingId = findKingIdNear(rightSillU)
+
+      let hdrId: string | null = null
+      if (upperCripples.length > 0 && spanRightU - spanLeftU > 0.04 && (leftKingId || rightKingId)) {
+        const hdrCenterY = op.yMax + 0.019
+        const hA = wallPtToWorld(spanLeftU, hdrCenterY)
+        const hB = wallPtToWorld(spanRightU, hdrCenterY)
+        hdrId = addSegMember({
+          role: 'wall-header',
+          system,
+          visualBucket: 'header-beam',
+          materialClass: 'spf-2x4',
+          nominalSize: '2x4',
+          start: hA,
+          end: hB,
+          widthM: studDepth,
+          depthM: plateThickness,
+          sourceNodeId,
+          vaultId,
+          codeRef: 'IRC R602.7',
+        })
+        if (hdrId) {
+          if (leftKingId) addEdge('BEARS_ON', hdrId, leftKingId)
+          if (rightKingId) addEdge('BEARS_ON', hdrId, rightKingId)
+        }
+      }
+
+      let sillId: string | null = null
+      if (lowerCripples.length > 0 && sillSpanRightU - sillSpanLeftU > 0.04) {
+        const sillCenterY = op.yMin - 0.019
+        const sA = wallPtToWorld(sillSpanLeftU, sillCenterY)
+        const sB = wallPtToWorld(sillSpanRightU, sillCenterY)
+        sillId = addSegMember({
+          role: 'wall-sill',
+          system,
+          visualBucket: 'plate-joist-brace',
+          materialClass: 'spf-2x4',
+          nominalSize: '2x4',
+          start: sA,
+          end: sB,
+          widthM: studDepth,
+          depthM: plateThickness,
+          sourceNodeId,
+          vaultId,
+          codeRef: 'IRC R602.7.5',
+        })
+        if (sillId) {
+          if (leftSillKingId) addEdge('BEARS_ON', sillId, leftSillKingId)
+          if (rightSillKingId) addEdge('BEARS_ON', sillId, rightSillKingId)
+        }
+      }
+
+      if (hdrId) {
+        for (const s of upperCripples) {
+          const cid = addSegMember({
+            role: 'wall-cripple',
+            system,
+            visualBucket: 'stud-rafter',
+            materialClass,
+            nominalSize,
+            start: [s.x, hdrTopY, s.z],
+            end: [s.x, s.topY, s.z],
+            widthM: studWidth,
+            depthM: studDepth,
+            sourceNodeId,
+            vaultId,
+            codeRef: 'IRC R602.7.5',
+          })
+          if (cid) addEdge('BEARS_ON', cid, hdrId)
+        }
+      }
+
+      if (sillId) {
+        for (const s of lowerCripples) {
+          const cid = addSegMember({
+            role: 'wall-cripple',
+            system,
+            visualBucket: 'stud-rafter',
+            materialClass,
+            nominalSize,
+            start: [s.x, s.baseY, s.z],
+            end: [s.x, sillBotY, s.z],
+            widthM: studWidth,
+            depthM: studDepth,
+            sourceNodeId,
+            vaultId,
+            codeRef: 'IRC R602.7.5',
+          })
+          if (cid) addEdge('BEARS_ON', sillId, cid)
+        }
+      }
+    }
+  }
+
   // Helper: find all vaults overlapping a world-space XZ box
   const findOverlappingVaults = (minX: number, maxX: number, minZ: number, maxZ: number): FramingVaultSpec[] =>
     vaults.filter(
@@ -2221,7 +2661,32 @@ export function compileStructuralFramingGraph(
         Math.min(maxZ, v.runMax) - Math.max(minZ, v.runMin) > 0.25,
     )
 
-  for (const seg of roofSegs) {
+  interface ValleyRaySpec {
+    segId: string
+    px: number
+    crossRidgeWorldX: number
+    zPeakHit: number
+    effPeakY: number
+    slope: number
+    crossSlope: number
+    hostRidgeZ: number
+    hostRidgeY: number
+    hostSlope: number
+    projSign: 1 | -1
+    valleyDropY: number
+    valleyWidthM: number
+    halfSpan: number
+    crossHalfSpan: number
+    westValleyId: string | null
+    eastValleyId: string | null
+  }
+  const crossGableValleyRays: ValleyRaySpec[] = []
+  // Process valleyClip cross-gables BEFORE host gables so crossGableValleyRays is populated for southValleyCutout!
+  const orderedRoofSegs = [...roofSegs].sort(
+    (a, b) => (a?.metadata?.valleyClip ? 0 : 1) - (b?.metadata?.valleyClip ? 0 : 1),
+  )
+
+  for (const seg of orderedRoofSegs) {
     const segId = String(seg.id)
     const { px, pz, yBase, rot: segRot } = resolveRoofSegWorldPose(seg)
     const w = Math.max(0.2, finiteOr(seg.width, 4))
@@ -2424,18 +2889,15 @@ export function compileStructuralFramingGraph(
       const hostRidgeY = finiteOr(rawVc.hostRidgeY, peakY + 0.3)
       const frontWallZ = finiteOr(meta.frontFaceWorldZ, pz + projSign * (w / 2))
       const frontTipZ = frontWallZ + projSign * ov
-      const valleyZ = (absDx: number) => {
-        const yC = peakY - absDx * slope
-        const runToHost = Math.min(250, Math.max(0.02, (hostRidgeY - yC) / hostSlope))
-        return hostRidgeZ + projSign * runToHost
-      }
-      const zPeakHit = valleyZ(0)
-      const zMinCross = Math.min(zPeakHit, frontWallZ)
-      const zMaxCross = Math.max(zPeakHit, frontWallZ)
+      const sideOv = Math.max(0, finiteOr(meta.sideOverhang, ov))
+      const rawPeakRunToHost = Math.min(250, Math.max(0.02, (hostRidgeY - peakY) / hostSlope))
+      const rawZPeakHit = hostRidgeZ + projSign * rawPeakRunToHost
+      const zMinCrossRaw = Math.min(rawZPeakHit, frontWallZ)
+      const zMaxCrossRaw = Math.max(rawZPeakHit, frontWallZ)
 
       // Check if a vaulted ceiling lies directly beneath this cross-gable
       const matchedVault =
-        findOverlappingVaults(px - halfSpan, px + halfSpan, zMinCross, zMaxCross).find(
+        findOverlappingVaults(px - halfSpan, px + halfSpan, zMinCrossRaw, zMaxCrossRaw).find(
           (v) => Math.abs(v.ridgeCenterCoord - px) <= 0.60,
         ) ?? null
 
@@ -2464,15 +2926,25 @@ export function compileStructuralFramingGraph(
         vaultRafterLiftM = Math.min(maxRoofSafeLiftM, Math.max(0, yRequiredCenterAtKnee - yCurrentCenterAtKnee))
       }
       const effPeakY = peakY + vaultRafterLiftM
-      const frontRidgeEndZ = frontWallZ - projSign * 0.04
+      const valleyZ = (absDx: number) => {
+        const yC = effPeakY - absDx * slope
+        const runToHost = Math.min(250, Math.max(0.02, (hostRidgeY - yC) / hostSlope))
+        return hostRidgeZ + projSign * runToHost
+      }
+      const zPeakHit = valleyZ(0)
+      const bargeZ = frontTipZ - projSign * 0.055
+      const frontRidgeEndZ = bargeZ
 
       // Ridge Member: Structural LVL Ridge Beam when vaulted (IRC R802.3.1), else 2×10 Ridge Board
-      const ridgeDepthM = matchedVault ? 0.302 : 0.24
+      // Extended as a cantilevered ridge out to bargeZ (staying strictly below the exterior roof sheathing peak!)
+      const baseRidgeDepthM = matchedVault ? 0.302 : 0.24
+      const ridgeDepthM = Math.min(baseRidgeDepthM, Math.max(0.11, crossRafterDepthM * 1.35))
       const ridgeWidthM = matchedVault ? 0.089 : 0.045
-      const ridgeCenterDropY = Math.max(
-        crossRafterDropY,
-        (ridgeDepthM / 2) * slopeHyp + (ridgeWidthM / 2) * slope + 0.02,
-      )
+      const maxSheathingSafeRidgeTopY = peakY + 0.105 * slopeHyp - (ridgeWidthM / 2) * slope - 0.015
+      const desiredRidgeCenterY =
+        effPeakY - crossRafterDropY - Math.max(0.01, (ridgeDepthM - crossRafterDepthM) * 0.35)
+      const ridgeCenterY = Math.min(desiredRidgeCenterY, maxSheathingSafeRidgeTopY - ridgeDepthM / 2)
+      const ridgeCenterDropY = effPeakY - ridgeCenterY
       const ridgeId = addSegMember({
         role: matchedVault ? 'structural-ridge-beam' : 'ridge-board',
         system: matchedVault ? 'vault-framing' : 'standard-roof',
@@ -2500,6 +2972,8 @@ export function compileStructuralFramingGraph(
         crossRafterDropY + 0.015,
         (valleyDepthM / 2) * slopeHyp + (valleyWidthM / 2) * slope + 0.01,
       )
+      let westValleyId: string | null = null
+      let eastValleyId: string | null = null
       for (const side of [-1, 1] as const) {
         const vEaveZ = valleyZ(halfSpan)
         const vId = addSegMember({
@@ -2509,28 +2983,49 @@ export function compileStructuralFramingGraph(
           materialClass: 'syp-2x10',
           nominalSize: '(2) 2x10',
           start: [px, effPeakY - valleyDropY, zPeakHit],
-          end: [px + side * halfSpan, yBase + wallH + vaultRafterLiftM - valleyDropY, vEaveZ],
+          end: [px + side * halfSpan, effPeakY - halfSpan * slope - valleyDropY, vEaveZ],
           widthM: valleyWidthM,
           depthM: valleyDepthM,
           sourceNodeId: segId,
           vaultId: matchedVault?.nodeId,
           codeRef: 'IRC R802.3',
         })
+        if (side === -1) westValleyId = vId ?? null
+        else eastValleyId = vId ?? null
         if (vId && ridgeId) addEdge('BEARS_ON', vId, ridgeId)
       }
 
-      const sideOv = Math.max(0, finiteOr(meta.sideOverhang, ov))
-      const stepSign = projSign >= 0 ? 1 : -1
-      const spanZ = Math.min(250, Math.abs(frontWallZ - zPeakHit))
+      // Record exact shared valley plane so host-gable southValleyCutout couples directly to this ray
+      crossGableValleyRays.push({
+        segId,
+        px,
+        crossRidgeWorldX: px,
+        zPeakHit,
+        effPeakY,
+        slope,
+        crossSlope: slope,
+        crossHalfSpan: halfSpan,
+        hostRidgeZ,
+        hostRidgeY,
+        hostSlope,
+        projSign,
+        valleyDropY,
+        valleyWidthM,
+        halfSpan,
+        westValleyId,
+        eastValleyId,
+      })
 
-      if (matchedVault) {
-        const ranges = coveredVaultRafterRanges.get(matchedVault.nodeId) ?? []
-        ranges.push({ zMin: Math.min(zPeakHit, frontWallZ), zMax: Math.max(zPeakHit, frontWallZ) })
-        coveredVaultRafterRanges.set(matchedVault.nodeId, ranges)
-      }
+      const stepSign: 1 | -1 = projSign >= 0 ? 1 : -1
+      const frontStudZ = frontWallZ - projSign * 0.075
+      const spanZ = Math.min(250, Math.abs(frontWallZ - zPeakHit))
+      const studWallDist = Math.abs(frontStudZ - zPeakHit)
+      let coveredZMin = Infinity
+      let coveredZMax = -Infinity
+      let lastInteriorRafterZ = frontStudZ
 
       let idx = 0
-      for (let dist = 0.35; dist <= spanZ + 0.05; dist += OC) {
+      for (let dist = 0.35; dist <= studWallDist - 0.08; dist += OC) {
         const rz = zPeakHit + stepSign * dist
         const maxDxAtZ = Math.min(halfSpan + sideOv, dist * (hostSlope / slope))
         if (maxDxAtZ < 0.30) continue
@@ -2557,17 +3052,38 @@ export function compileStructuralFramingGraph(
             if (ridgeId) addEdge('BEARS_ON', rId, ridgeId)
           }
         }
+        if (pairIds.length === 2) {
+          lastInteriorRafterZ = rz
+        }
 
         if (matchedVault) {
           // Vaulted mode: Continuous 2×8 Collar Ties @ 16" OC locked strictly to exact vault peakHeightM + flatStripWidthM!
           const band = getVaultFlatBandAtZ(rz, matchedVault)
           const ctDepthM = 0.184
           const ctY = matchedVault.levelY + band.yPeakAtZ + 0.115
-          const ctTopEdgeY = ctY + (ctDepthM / 2) * slopeHyp + 0.04
-          const maxCtHalfSpan = Math.max(0, Math.min(maxDxAtZ - 0.04, (effPeakY - ctTopEdgeY) / Math.max(0.1, slope)))
+          const rafterMinCenterY = endY - crossRafterDropY
+          // Only claim vault rafter coverage where cross-gable cathedral rafters actually descend to ctY!
+          if (pairIds.length === 2 && rafterMinCenterY <= ctY + 0.05) {
+            if (rz < coveredZMin) coveredZMin = rz
+            if (rz > coveredZMax) coveredZMax = rz
+          }
+          const ctTopRefY = Math.min(effPeakY, peakY + 0.105 * slopeHyp - 0.02)
+          const ctTopEdgeY = ctY + (ctDepthM / 2) * slopeHyp + 0.02
+          const maxCtHalfSpan = Math.max(
+            0,
+            Math.min(maxDxAtZ - 0.04, (ctTopRefY - ctTopEdgeY) / Math.max(0.1, slope)),
+          )
           const ctLeftX = px - maxCtHalfSpan
           const ctRightX = px + maxCtHalfSpan
-          if (ctRightX - ctLeftX > 0.35 && ctTopEdgeY < effPeakY - 0.02) {
+          const rafterCenterYAtCtEnd = effPeakY - crossRafterDropY - maxCtHalfSpan * slope
+          const verticalTouchTol = (crossRafterDepthM + ctDepthM) * 0.45
+          if (
+            pairIds.length === 2 &&
+            ctRightX - ctLeftX > 0.35 &&
+            ctTopEdgeY < ctTopRefY - 0.02 &&
+            ctY >= rafterMinCenterY - 0.05 &&
+            Math.abs(rafterCenterYAtCtEnd - ctY) <= verticalTouchTol
+          ) {
             const ctId = addSegMember({
               role: 'collar-tie',
               system: 'vault-framing',
@@ -2593,7 +3109,7 @@ export function compileStructuralFramingGraph(
                 sku: 'LSSU28',
                 kind: 'sloped-hanger',
                 position: [ctLeftX, ctY, rz],
-                attachedMemberIds: [ctId, ...(pairIds[0] ? [pairIds[0]] : [])],
+                attachedMemberIds: [ctId, pairIds[0]!],
                 sourceNodeId: segId,
                 vaultId: matchedVault.nodeId,
                 codeRef: 'IRC R802.3.1 / ESR-1545',
@@ -2602,7 +3118,7 @@ export function compileStructuralFramingGraph(
                 sku: 'LSSU28',
                 kind: 'sloped-hanger',
                 position: [ctRightX, ctY, rz],
-                attachedMemberIds: [ctId, ...(pairIds[1] ? [pairIds[1]] : [])],
+                attachedMemberIds: [ctId, pairIds[1]!],
                 sourceNodeId: segId,
                 vaultId: matchedVault.nodeId,
                 codeRef: 'IRC R802.3.1 / ESR-1545',
@@ -2639,7 +3155,16 @@ export function compileStructuralFramingGraph(
           const ctPeakRefY = Math.min(peakY, effPeakY)
           const ctDx = Math.min(maxDxAtZ * 0.52, halfSpan * 0.45)
           const ctY = ctPeakRefY - ctDx * slope - (ctDepthM / 2) * slopeHyp - 0.04
-          if (ctDx >= 0.22 && ctY > yBase + 0.12) {
+          const rafterMinCenterY = endY - crossRafterDropY
+          const rafterCenterYAtCtEnd = effPeakY - crossRafterDropY - ctDx * slope
+          const verticalTouchTol = (crossRafterDepthM + ctDepthM) * 0.45
+          if (
+            pairIds.length === 2 &&
+            ctDx >= 0.22 &&
+            ctY > yBase + 0.12 &&
+            ctY >= rafterMinCenterY - 0.05 &&
+            Math.abs(rafterCenterYAtCtEnd - ctY) <= verticalTouchTol
+          ) {
             for (const [ca, cb] of clipSegmentOutsideHvac(
               [px - ctDx, ctY, rz],
               [px + ctDx, ctY, rz],
@@ -2691,10 +3216,65 @@ export function compileStructuralFramingGraph(
       // Front Cross-Gable End Wall Framing — WITH TRUE CLERESTORY WINDOW ROUGH OPENINGS when vaulted!
       // frontWallZ is the exterior siding plane (three-roof extrudes inward 0.14m along -projSign),
       // so center all gable-wall framing strictly inside the wall cavity at frontStudZ!
-      const frontStudZ = frontWallZ - projSign * 0.075
       const frontStudDepthM = matchedVault ? 0.115 : 0.089
       const clerestoryWins = matchedVault?.southClerestoryWindows ?? []
       const wallBotY = matchedVault ? matchedVault.levelY + matchedVault.baseWallHeightM + 0.04 : yBase + 0.04
+
+      // Continuous Gable-End Bottom Plate at frontStudZ (2x6, y = wallBotY - 0.019) so every stud bears cleanly
+      const frontBottomPlateHalfSpan = Math.max(0.2, halfSpan - 0.04)
+      const frontBotPlateId = addSegMember({
+        role: 'wall-bottom-plate',
+        system: matchedVault ? 'vault-framing' : 'standard-roof',
+        visualBucket: 'plate-joist-brace',
+        materialClass: 'spf-2x6',
+        nominalSize: '2x6',
+        start: [px - frontBottomPlateHalfSpan, wallBotY - 0.019, frontStudZ],
+        end: [px + frontBottomPlateHalfSpan, wallBotY - 0.019, frontStudZ],
+        widthM: frontStudDepthM,
+        depthM: 0.038,
+        sourceNodeId: segId,
+        vaultId: matchedVault?.nodeId,
+        codeRef: 'IRC R602.3',
+      })
+
+      // Full-Span Pair of Sloped Gable-End Rafters directly at z = frontStudZ (caps all front gable & king studs!)
+      const frontEndMaxDx = Math.min(halfSpan + sideOv - 0.03, Math.max(0.30, studWallDist * (hostSlope / slope)))
+      const frontEndY = effPeakY - frontEndMaxDx * slope
+      const frontGableRafterBySide = new Map<-1 | 1, string>()
+      for (const side of [-1, 1] as const) {
+        const endRId = addSegMember({
+          role: matchedVault ? 'cathedral-rafter' : 'common-rafter',
+          system: matchedVault ? 'vault-framing' : 'standard-roof',
+          visualBucket: 'stud-rafter',
+          materialClass: 'syp-2x8',
+          nominalSize: '2x8',
+          start: [px, effPeakY - crossRafterDropY, frontStudZ],
+          end: [px + side * frontEndMaxDx, frontEndY - crossRafterDropY, frontStudZ],
+          widthM: 0.038,
+          depthM: crossRafterDepthM,
+          sourceNodeId: segId,
+          vaultId: matchedVault?.nodeId,
+          codeRef: 'IRC R802.4',
+        })
+        if (endRId) {
+          frontGableRafterBySide.set(side, endRId)
+          if (ridgeId) addEdge('BEARS_ON', endRId, ridgeId)
+        }
+      }
+
+      if (matchedVault) {
+        const bandAtFront = getVaultFlatBandAtZ(frontStudZ, matchedVault)
+        const ctYAtFront = matchedVault.levelY + bandAtFront.yPeakAtZ + 0.115
+        if (frontGableRafterBySide.size === 2 && frontEndY - crossRafterDropY <= ctYAtFront + 0.05) {
+          if (frontStudZ < coveredZMin) coveredZMin = frontStudZ
+          if (frontStudZ > coveredZMax) coveredZMax = frontStudZ
+        }
+        if (coveredZMin <= coveredZMax) {
+          const ranges = coveredVaultRafterRanges.get(matchedVault.nodeId) ?? []
+          ranges.push({ zMin: coveredZMin, zMax: coveredZMax })
+          coveredVaultRafterRanges.set(matchedVault.nodeId, ranges)
+        }
+      }
 
       // Frame each clerestory window rough opening (double header, double sill, jack studs, full king studs)
       for (const cw of clerestoryWins) {
@@ -2751,9 +3331,10 @@ export function compileStructuralFramingGraph(
             vaultId: matchedVault!.nodeId,
           })
           if (hdrId && jackId) addEdge('BEARS_ON', hdrId, jackId)
+          if (jackId && frontBotPlateId) addEdge('BEARS_ON', jackId, frontBotPlateId)
           const kTopY = effPeakY - Math.abs(kx - px) * slope - crossRafterDropY
           if (kTopY > wallBotY + 0.15) {
-            addSegMember({
+            const kingId = addSegMember({
               role: 'vault-clerestory-king',
               system: 'vault-framing',
               visualBucket: 'stud-rafter',
@@ -2766,6 +3347,10 @@ export function compileStructuralFramingGraph(
               sourceNodeId: segId,
               vaultId: matchedVault!.nodeId,
             })
+            const kingSide: -1 | 1 = kx < px ? -1 : 1
+            const capRafId = frontGableRafterBySide.get(kingSide)
+            if (capRafId && kingId) addEdge('BEARS_ON', capRafId, kingId)
+            if (kingId && frontBotPlateId) addEdge('BEARS_ON', kingId, frontBotPlateId)
           }
         }
       }
@@ -2788,7 +3373,10 @@ export function compileStructuralFramingGraph(
             vaultId: matchedVault.nodeId,
             codeRef: 'IRC R802.3.1 / R502.6',
           })
-          if (ridgePostId) addEdge('BEARS_ON', ridgeId, ridgePostId)
+          if (ridgePostId) {
+            addEdge('BEARS_ON', ridgeId, ridgePostId)
+            if (frontBotPlateId) addEdge('BEARS_ON', ridgePostId, frontBotPlateId)
+          }
         }
       }
 
@@ -2855,11 +3443,13 @@ export function compileStructuralFramingGraph(
         }
       }
 
-      // Front Cross-Gable Barge / Fly Rafters (seated strictly behind front rake trim & inside roof envelope!)
-      const bargeZ = frontTipZ - projSign * 0.055
+      // Front Cross-Gable Barge / Fly Rafters + 24" OC Cantilevered Outlookers (IRC R802.4)
       const bargeRun = Math.max(0.2, halfSpan + sideOv - 0.03)
+      const outlookerSpacingM = 0.6096 // 24" OC
+      const lastRafterDist = Math.abs(lastInteriorRafterZ - zPeakHit)
+      const maxDxAtLastRafter = Math.min(halfSpan + sideOv, lastRafterDist * (hostSlope / slope))
       for (const side of [-1, 1] as const) {
-        addSegMember({
+        const bargeId = addSegMember({
           role: 'barge-rafter',
           system: matchedVault ? 'vault-framing' : 'standard-roof',
           visualBucket: 'plate-joist-brace',
@@ -2871,7 +3461,42 @@ export function compileStructuralFramingGraph(
           depthM: crossRafterDepthM,
           sourceNodeId: segId,
           vaultId: matchedVault?.nodeId,
+          codeRef: 'IRC R802.4',
         })
+        if (bargeId && ridgeId) {
+          addEdge('BEARS_ON', bargeId, ridgeId)
+        }
+        const gableEndRafId = frontGableRafterBySide.get(side)
+        const outlookerDxs: number[] = []
+        for (let odx = 0.45; odx <= bargeRun - 0.15; odx += outlookerSpacingM) {
+          outlookerDxs.push(odx)
+        }
+        if (bargeRun > 0.30 && (outlookerDxs.length === 0 || bargeRun - outlookerDxs[outlookerDxs.length - 1]! > 0.18)) {
+          outlookerDxs.push(Math.max(0.25, bargeRun - 0.04))
+        }
+        for (const odx of outlookerDxs) {
+          const anchorZ = odx <= maxDxAtLastRafter - 0.02 ? lastInteriorRafterZ : frontStudZ
+          if (Math.abs(bargeZ - anchorZ) < 0.06) continue
+          const outY = effPeakY - odx * slope - crossRafterDropY
+          const outId = addSegMember({
+            role: 'lateral-strongback',
+            system: matchedVault ? 'vault-framing' : 'standard-roof',
+            visualBucket: 'plate-joist-brace',
+            materialClass: 'spf-2x4',
+            nominalSize: '2x4',
+            start: [px + side * odx, outY, anchorZ],
+            end: [px + side * odx, outY, bargeZ],
+            widthM: 0.089,
+            depthM: 0.038,
+            sourceNodeId: segId,
+            vaultId: matchedVault?.nodeId,
+            codeRef: 'IRC R802.4',
+          })
+          if (outId) {
+            if (bargeId) addEdge('BEARS_ON', bargeId, outId)
+            if (gableEndRafId) addEdge('BEARS_ON', outId, gableEndRafId)
+          }
+        }
       }
       continue
     }
@@ -3025,6 +3650,8 @@ export function compileStructuralFramingGraph(
               v.runMax + 0.1,
             ) !== null,
         ) ?? null
+      const ridgeXMin = meta.westFlushToWall ? px - w / 2 : xStart
+      const ridgeXMax = meta.eastFlushToWall ? px + w / 2 : xEnd
       const stdRidgeW = ridgeVault ? 0.089 : 0.045
       const stdRidgeD = ridgeVault ? 0.302 : 0.26
       const stdRidgeTopY = peakY - (stdRidgeW / 2) * slope - 0.005
@@ -3035,8 +3662,8 @@ export function compileStructuralFramingGraph(
         'header-beam',
         ridgeVault ? 'lvl' : 'syp-2x10',
         ridgeVault ? '(2) 1-3/4"x11-7/8" LVL' : '2x10',
-        [xStart, stdRidgeCenterY, pz],
-        [xEnd, stdRidgeCenterY, pz],
+        [ridgeXMin, stdRidgeCenterY, pz],
+        [ridgeXMax, stdRidgeCenterY, pz],
         stdRidgeW,
         stdRidgeD,
         ridgeVault?.nodeId,
@@ -3052,8 +3679,8 @@ export function compileStructuralFramingGraph(
           'header-beam',
           'syp-2x10',
           '(2) 2x10',
-          [xStart, breakY - 0.14, breakZ],
-          [xEnd, breakY - 0.14, breakZ],
+          [ridgeXMin, breakY - 0.14, breakZ],
+          [ridgeXMax, breakY - 0.14, breakZ],
           0.095,
           0.235,
         )
@@ -3077,6 +3704,9 @@ export function compileStructuralFramingGraph(
         readonly maxZ: number
       }
       const rawCeilingOpenings: LocalCeilingOpening[] = []
+      const joistDepthM = 0.184
+      const joistBandLo = ceilingJoistY - joistDepthM / 2 - 0.03
+      const joistBandHi = ceilingJoistY + joistDepthM / 2 + 0.03
 
       for (const hs of hvacGeometry.segments) {
         const la = worldToLocal(hs.start)
@@ -3107,15 +3737,13 @@ export function compileStructuralFramingGraph(
           }
         }
 
-        const bandLo = yBase - 0.03
-        const bandHi = yBase + 0.19
-        if (lMaxY >= bandLo && lMinY <= bandHi) {
+        if (lMaxY >= joistBandLo && lMinY <= joistBandHi) {
           if (hs.kind === 'plenum') {
             rawCeilingOpenings.push({ id: hs.id, minX: lMinX, maxX: lMaxX, minZ: lMinZ, maxZ: lMaxZ })
           } else {
             const dy = Math.abs(lb[1] - la[1])
             const dHoriz = Math.hypot(lb[0] - la[0], lb[2] - la[2])
-            if (dy >= 0.10 && (dHoriz < 1e-4 || dy / dHoriz >= 0.35)) {
+            if (dy >= 0.08) {
               const halfLocalX =
                 dHoriz < 1e-4
                   ? localPadX
@@ -3125,8 +3753,8 @@ export function compileStructuralFramingGraph(
                   ? localPadZ
                   : Math.max(0.02, hs.shape === 'rectangular' ? Math.hypot(hs.halfWidthM, hs.halfHeightM) : hs.halfWidthM)
               const uy = lb[1] - la[1]
-              const tLo = Math.max(0, Math.min(1, (bandLo - hs.halfHeightM - la[1]) / uy))
-              const tHi = Math.max(0, Math.min(1, (bandHi + hs.halfHeightM - la[1]) / uy))
+              const tLo = Math.max(0, Math.min(1, (joistBandLo - hs.halfHeightM - la[1]) / uy))
+              const tHi = Math.max(0, Math.min(1, (joistBandHi + hs.halfHeightM - la[1]) / uy))
               const x0 = la[0] + (lb[0] - la[0]) * tLo
               const x1 = la[0] + (lb[0] - la[0]) * tHi
               const z0 = la[2] + (lb[2] - la[2]) * tLo
@@ -3138,6 +3766,9 @@ export function compileStructuralFramingGraph(
                 minZ: Math.min(z0, z1) - halfLocalZ,
                 maxZ: Math.max(z0, z1) + halfLocalZ,
               })
+            } else {
+              // Horizontal duct intersecting ceiling-joist depth band
+              rawCeilingOpenings.push({ id: hs.id, minX: lMinX, maxX: lMaxX, minZ: lMinZ, maxZ: lMaxZ })
             }
           }
         }
@@ -3189,7 +3820,6 @@ export function compileStructuralFramingGraph(
         }
       }
 
-      const emittedHeadersByKey = new Map<string, string | null>()
       let idx = 0
       const baseCollarY = yBase + wallH + rise * 0.66
       const collarY = atticChase ? Math.max(baseCollarY, atticChase.topYM + 0.10) : baseCollarY
@@ -3200,174 +3830,294 @@ export function compileStructuralFramingGraph(
       const webMidNorthY = peakY - actualNorth * 0.50 * slope - 0.06
 
       const joistXs: number[] = []
-      for (let rx = xStart; rx <= xEnd + 0.05; rx += OC) {
-        joistXs.push(Math.min(rx, xEnd))
+      for (let rx = xStart; rx < xEnd - 0.04; rx += OC) {
+        joistXs.push(rx)
       }
+      if (joistXs.length === 0 || xEnd - joistXs[joistXs.length - 1]! > 0.04) {
+        joistXs.push(xEnd)
+      }
+
+      // Resolve exact cross-gable valley ray (from Chunk 1's crossGableValleyRays if available, else southCut fallback)
+      const matchedValleyRay =
+        southCut && typeof crossGableValleyRays !== 'undefined'
+          ? (crossGableValleyRays.find(
+              (vr) =>
+                vr.projSign > 0 &&
+                Math.abs(vr.crossRidgeWorldX - southCut.crossRidgeWorldX) < 0.25 &&
+                Math.abs(vr.hostRidgeZ - pz) < 0.5 &&
+                Math.abs(vr.hostRidgeY - peakY) < 0.5,
+            ) ?? null)
+          : null
+
+      // Precompute vault-clipped AND HVAC-cut local Z intervals for all ceiling joists BEFORE trimmer selection (IRC R802.9)
+      interface PreparedJoistInterval {
+        readonly zA: number
+        readonly zB: number
+        readonly cutMinHvac: boolean
+        readonly cutMaxHvac: boolean
+      }
+      const joistBaseZMin = pz - actualNorth
+      const joistBaseZMax = pz + actualSouth
+      const preparedJoists: Array<PreparedJoistInterval[]> = []
+      const isUncutTrimmerByIdx: boolean[] = []
 
       for (let jIdx = 0; jIdx < joistXs.length; jIdx++) {
         const cx = joistXs[jIdx]!
+        const wFullA = rotPt([cx, ceilingJoistY, joistBaseZMin])
+        const wFullB = rotPt([cx, ceilingJoistY, joistBaseZMax])
+        const vaultSpans: Array<{ zA: number; zB: number }> = []
+        for (const [va, vb] of clipWorldSegOutsideVaults(wFullA, wFullB, overlappingVaults, 0.25)) {
+          const la = worldToLocal(va)
+          const lb = worldToLocal(vb)
+          const z0 = Math.min(la[2], lb[2])
+          const z1 = Math.max(la[2], lb[2])
+          if (z1 - z0 >= 0.16) vaultSpans.push({ zA: z0, zB: z1 })
+        }
 
-        // Ceiling Joist / Truss Bottom Chord — headed around HVAC plenums/risers & clipped outside vaulted ceilings!
         const hitOpenings = ceilingOpenings.filter(
           (op) => cx >= op.minX - 0.045 && cx <= op.maxX + 0.045,
         )
-        let localJoistZIntervals: Array<{
-          zA: number
-          zB: number
-          cutMinOp?: LocalCeilingOpening
-          cutMaxOp?: LocalCeilingOpening
-        }> = [{ zA: pz - actualNorth, zB: pz + actualSouth }]
-
+        const mergedCuts: Array<{ cutA: number; cutB: number }> = []
         if (hitOpenings.length > 0) {
           const sortedOps = [...hitOpenings].sort((a, b) => a.minZ - b.minZ)
-          const mergedCuts: Array<{
-            cutA: number
-            cutB: number
-            minOp: LocalCeilingOpening
-            maxOp: LocalCeilingOpening
-          }> = []
           for (const op of sortedOps) {
             const cutA = op.minZ - 0.095
             const cutB = op.maxZ + 0.095
             const last = mergedCuts[mergedCuts.length - 1]
             if (last && cutA <= last.cutB + 0.02) {
-              if (cutB > last.cutB) {
-                last.cutB = cutB
-                last.maxOp = op
-              }
+              if (cutB > last.cutB) last.cutB = cutB
             } else {
-              mergedCuts.push({ cutA, cutB, minOp: op, maxOp: op })
+              mergedCuts.push({ cutA, cutB })
             }
           }
-          const nextIntervals: typeof localJoistZIntervals = []
-          for (const iv of localJoistZIntervals) {
-            let curStart = iv.zA
-            let startOp: LocalCeilingOpening | undefined = iv.cutMinOp
-            for (const mc of mergedCuts) {
-              if (mc.cutB <= curStart || mc.cutA >= iv.zB) continue
-              if (mc.cutA - curStart >= 0.16) {
-                nextIntervals.push({ zA: curStart, zB: mc.cutA, cutMinOp: startOp, cutMaxOp: mc.minOp })
-              }
-              curStart = Math.max(curStart, mc.cutB)
-              startOp = mc.maxOp
-            }
-            if (iv.zB - curStart >= 0.16) {
-              nextIntervals.push({ zA: curStart, zB: iv.zB, cutMinOp: startOp, cutMaxOp: iv.cutMaxOp })
-            }
-          }
-          localJoistZIntervals = nextIntervals
         }
 
-        for (const iv of localJoistZIntervals) {
+        const finalIvs: PreparedJoistInterval[] = []
+        let hadHvacCut = false
+        for (const vs of vaultSpans) {
+          let curStart = vs.zA
+          let startWasHvac = false
+          for (const mc of mergedCuts) {
+            if (mc.cutB <= curStart || mc.cutA >= vs.zB) continue
+            hadHvacCut = true
+            if (mc.cutA - curStart >= 0.16) {
+              finalIvs.push({ zA: curStart, zB: mc.cutA, cutMinHvac: startWasHvac, cutMaxHvac: true })
+            }
+            curStart = Math.max(curStart, mc.cutB)
+            startWasHvac = true
+          }
+          if (vs.zB - curStart >= 0.16) {
+            finalIvs.push({ zA: curStart, zB: vs.zB, cutMinHvac: startWasHvac, cutMaxHvac: false })
+          }
+        }
+        preparedJoists.push(finalIvs)
+        isUncutTrimmerByIdx.push(!hadHvacCut && finalIvs.length > 0)
+      }
+
+      const canTrimmerCarryZ = (jIndex: number, zTarget: number): boolean => {
+        if (!isUncutTrimmerByIdx[jIndex]) return false
+        return preparedJoists[jIndex]!.some((iv) => zTarget >= iv.zA - 0.05 && zTarget <= iv.zB + 0.05)
+      }
+
+      interface PlannedJoistHeader {
+        readonly key: string
+        readonly endLocalZ: number
+        readonly hdrXMin: number
+        readonly hdrXMax: number
+        readonly leftTrimmerIdx: number | null
+        readonly rightTrimmerIdx: number | null
+        readonly tailRefs: Array<{ jIdx: number; cx: number }>
+      }
+      const plannedHeaders = new Map<string, PlannedJoistHeader>()
+      const trimmerTailCount = new Map<number, number>()
+      const xWallMinBound = meta.westFlushToWall ? px - w / 2 : xStart
+      const xWallMaxBound = meta.eastFlushToWall ? px + w / 2 : xEnd
+
+      for (let jIdx = 0; jIdx < joistXs.length; jIdx++) {
+        const cx = joistXs[jIdx]!
+        for (const iv of preparedJoists[jIdx]!) {
+          for (const [endLocalZ, isCut] of [
+            [iv.zB, iv.cutMaxHvac],
+            [iv.zA, iv.cutMinHvac],
+          ] as const) {
+            if (!isCut) continue
+            let li = jIdx - 1
+            while (li >= 0 && !canTrimmerCarryZ(li, endLocalZ)) li--
+            let ri = jIdx + 1
+            while (ri < joistXs.length && !canTrimmerCarryZ(ri, endLocalZ)) ri++
+            if (li < 0 && ri >= joistXs.length) continue
+            const hdrXMin = li >= 0 ? joistXs[li]! : xWallMinBound
+            const hdrXMax = ri < joistXs.length ? joistXs[ri]! : xWallMaxBound
+            if (hdrXMax - hdrXMin < 0.18) continue
+            const hdrKey = `${Math.round(endLocalZ * 1000)}:${Math.round(hdrXMin * 1000)}:${Math.round(hdrXMax * 1000)}`
+            let plan = plannedHeaders.get(hdrKey)
+            if (!plan) {
+              plan = {
+                key: hdrKey,
+                endLocalZ,
+                hdrXMin,
+                hdrXMax,
+                leftTrimmerIdx: li >= 0 ? li : null,
+                rightTrimmerIdx: ri < joistXs.length ? ri : null,
+                tailRefs: [],
+              }
+              plannedHeaders.set(hdrKey, plan)
+            }
+            plan.tailRefs.push({ jIdx, cx })
+          }
+        }
+      }
+
+      for (const plan of plannedHeaders.values()) {
+        if (plan.leftTrimmerIdx !== null) {
+          trimmerTailCount.set(
+            plan.leftTrimmerIdx,
+            (trimmerTailCount.get(plan.leftTrimmerIdx) ?? 0) + plan.tailRefs.length,
+          )
+        }
+        if (plan.rightTrimmerIdx !== null) {
+          trimmerTailCount.set(
+            plan.rightTrimmerIdx,
+            (trimmerTailCount.get(plan.rightTrimmerIdx) ?? 0) + plan.tailRefs.length,
+          )
+        }
+      }
+
+      const trimmerIdsByJoistIdx = new Map<number, Array<{ id: string; zA: number; zB: number }>>()
+      const tailIdByJoistAndEndZ = new Map<string, string>()
+
+      for (let jIdx = 0; jIdx < joistXs.length; jIdx++) {
+        const cx = joistXs[jIdx]!
+        const isDoubledTrimmer = (trimmerTailCount.get(jIdx) ?? 0) >= 2
+        for (const iv of preparedJoists[jIdx]!) {
           const worldJoistA = rotPt([cx, ceilingJoistY, iv.zA])
           const worldJoistB = rotPt([cx, ceilingJoistY, iv.zB])
-          for (const [ja, jb] of clipWorldSegOutsideVaults(worldJoistA, worldJoistB, overlappingVaults, 0.25)) {
-            const tailId = addSegMember({
-              role: 'ceiling-joist',
-              system: 'standard-roof',
-              visualBucket: 'plate-joist-brace',
-              materialClass: 'syp-2x8',
-              nominalSize: '2x8',
-              start: ja,
-              end: jb,
-              widthM: 0.038,
-              depthM: 0.184,
-              sourceNodeId: segId,
-              codeRef: 'IRC R802.5.1',
-            })
-            if (!tailId) continue
+          const tailId = addSegMember({
+            role: 'ceiling-joist',
+            system: 'standard-roof',
+            visualBucket: 'plate-joist-brace',
+            materialClass: 'syp-2x8',
+            nominalSize: isDoubledTrimmer ? '(2) 2x8' : '2x8',
+            start: worldJoistA,
+            end: worldJoistB,
+            widthM: isDoubledTrimmer ? 0.076 : 0.038,
+            depthM: joistDepthM,
+            sourceNodeId: segId,
+            codeRef: isDoubledTrimmer ? 'IRC R802.9' : 'IRC R802.5.1',
+          })
+          if (!tailId) continue
+          if (isUncutTrimmerByIdx[jIdx]) {
+            const list = trimmerIdsByJoistIdx.get(jIdx) ?? []
+            list.push({ id: tailId, zA: iv.zA, zB: iv.zB })
+            trimmerIdsByJoistIdx.set(jIdx, list)
+          }
+          if (iv.cutMaxHvac) tailIdByJoistAndEndZ.set(`${jIdx}:${Math.round(iv.zB * 1000)}`, tailId)
+          if (iv.cutMinHvac) tailIdByJoistAndEndZ.set(`${jIdx}:${Math.round(iv.zA * 1000)}`, tailId)
+        }
+      }
 
-            for (const [endLocalZ, boundOp] of [
-              [iv.zB, iv.cutMaxOp],
-              [iv.zA, iv.cutMinOp],
-            ] as const) {
-              if (!boundOp) continue
-              const joistCutNearBound = (jx: number): boolean =>
-                ceilingOpenings.some(
-                  (o) =>
-                    jx >= o.minX - 0.045 &&
-                    jx <= o.maxX + 0.045 &&
-                    o.minZ <= boundOp.maxZ + 0.10 &&
-                    o.maxZ >= boundOp.minZ - 0.10,
-                )
-              let li = jIdx - 1
-              while (li >= 0 && joistCutNearBound(joistXs[li]!)) li--
-              let ri = jIdx + 1
-              while (ri < joistXs.length && joistCutNearBound(joistXs[ri]!)) ri++
-              if (li < 0 && ri >= joistXs.length) continue
-              const hdrXMin = li >= 0 ? joistXs[li]! : (joistXs[0] ?? xStart)
-              const hdrXMax = ri < joistXs.length ? joistXs[ri]! : (joistXs[joistXs.length - 1] ?? xEnd)
-              if (hdrXMax - hdrXMin < 0.18) continue
-              const hdrKey = `${Math.round(endLocalZ * 1000)}:${Math.round(hdrXMin * 1000)}:${Math.round(hdrXMax * 1000)}`
-              let hdrId: string | null = null
-              if (emittedHeadersByKey.has(hdrKey)) {
-                hdrId = emittedHeadersByKey.get(hdrKey) ?? null
-              } else {
-                const wHdrA = rotPt([hdrXMin, ceilingJoistY, endLocalZ])
-                const wHdrB = rotPt([hdrXMax, ceilingJoistY, endLocalZ])
-                if (overlappingVaults.every((v) => !measureSegmentVaultIntrusion(wHdrA, wHdrB, v, 0.184).intrudes)) {
-                  hdrId = addSegMember({
-                    role: 'ceiling-joist',
-                    system: 'standard-roof',
-                    visualBucket: 'header-beam',
-                    materialClass: 'syp-2x8',
-                    nominalSize: '(2) 2x8',
-                    start: wHdrA,
-                    end: wHdrB,
-                    widthM: 0.076,
-                    depthM: 0.184,
-                    sourceNodeId: segId,
-                    codeRef: 'IRC R802.9',
-                  })
-                }
-                emittedHeadersByKey.set(hdrKey, hdrId)
-              }
-              const hangerPos = rotPt([cx, ceilingJoistY, endLocalZ])
-              if (overlappingVaults.every((v) => !measureSegmentVaultIntrusion(hangerPos, hangerPos, v, 0.184).intrudes)) {
-                addHardware({
-                  sku: 'LUS210',
-                  kind: 'joist-hanger',
-                  position: hangerPos,
-                  attachedMemberIds: hdrId ? [tailId, hdrId] : [tailId],
-                  sourceNodeId: segId,
-                  codeRef: 'IRC R802.9 / ESR-1781',
-                })
-                if (hdrId) addEdge('BEARS_ON', tailId, hdrId)
-              }
+      for (const plan of plannedHeaders.values()) {
+        const wHdrA = rotPt([plan.hdrXMin, ceilingJoistY, plan.endLocalZ])
+        const wHdrB = rotPt([plan.hdrXMax, ceilingJoistY, plan.endLocalZ])
+        if (!overlappingVaults.every((v) => !measureSegmentVaultIntrusion(wHdrA, wHdrB, v, joistDepthM).intrudes)) {
+          continue
+        }
+        const hdrId = addSegMember({
+          role: 'ceiling-joist',
+          system: 'standard-roof',
+          visualBucket: 'header-beam',
+          materialClass: 'syp-2x8',
+          nominalSize: '(2) 2x8',
+          start: wHdrA,
+          end: wHdrB,
+          widthM: 0.076,
+          depthM: joistDepthM,
+          sourceNodeId: segId,
+          codeRef: 'IRC R802.9',
+        })
+        if (!hdrId) continue
+        for (const tIdx of [plan.leftTrimmerIdx, plan.rightTrimmerIdx]) {
+          if (tIdx === null) continue
+          for (const seg of trimmerIdsByJoistIdx.get(tIdx) ?? []) {
+            if (plan.endLocalZ >= seg.zA - 0.05 && plan.endLocalZ <= seg.zB + 0.05) {
+              addEdge('BEARS_ON', hdrId, seg.id)
             }
           }
         }
+        for (const tr of plan.tailRefs) {
+          const tailId = tailIdByJoistAndEndZ.get(`${tr.jIdx}:${Math.round(plan.endLocalZ * 1000)}`)
+          if (!tailId) continue
+          addEdge('BEARS_ON', tailId, hdrId)
+          const hangerPos = rotPt([tr.cx, ceilingJoistY, plan.endLocalZ])
+          if (overlappingVaults.every((v) => !measureSegmentVaultIntrusion(hangerPos, hangerPos, v, joistDepthM).intrudes)) {
+            addHardware({
+              sku: 'LUS210',
+              kind: 'joist-hanger',
+              position: hangerPos,
+              attachedMemberIds: [tailId, hdrId],
+              sourceNodeId: segId,
+              codeRef: 'IRC R802.9 / ESR-1781',
+            })
+          }
+        }
+      }
 
-        // South Rafter — analytically clipped against `southValleyCutout` so zero host rafters pierce cross-gable!
+      for (let jIdx = 0; jIdx < joistXs.length; jIdx++) {
+        const cx = joistXs[jIdx]!
+
+        // South Rafter — analytically intersected with cross-gable valley plane so jack tips seat directly on valley rafters!
         let southRunEff = actualSouth + southOv
         let isSouthJack = false
+        let matchedValleyRafterId: string | null = null
         if (southCut && slope > 0.01) {
-          const yCrossAtCx = southCut.crossPeakWorldY - Math.abs(cx - southCut.crossRidgeWorldX) * southCut.crossSlope
-          // Account for vaulted rafter lift so 7:12 valley jack tips seat cleanly above the vaulted ceiling drywall
-          const tipLift = overlappingVaults.length > 0 ? 0.12 : 0
-          const zValleyAtCx = pz + (peakY - (yCrossAtCx + tipLift)) / slope
-          const valleyRun = zValleyAtCx - pz
-          if (valleyRun < southRunEff - 0.05) {
-            southRunEff = Math.max(0, valleyRun)
-            isSouthJack = true
+          const crossRidgeX = matchedValleyRay ? matchedValleyRay.crossRidgeWorldX : southCut.crossRidgeWorldX
+          const crossPeakY = matchedValleyRay ? matchedValleyRay.effPeakY : southCut.crossPeakWorldY
+          const crossSlp = matchedValleyRay ? matchedValleyRay.crossSlope : southCut.crossSlope
+          const absDxCross = Math.abs(cx - crossRidgeX)
+          const withinCrossSpan = matchedValleyRay ? absDxCross <= matchedValleyRay.crossHalfSpan + 0.05 : true
+          if (withinCrossSpan) {
+            const yCrossAtCx = crossPeakY - absDxCross * crossSlp
+            const zPeakMin = matchedValleyRay ? matchedValleyRay.zPeakHit : pz + Math.max(0.02, (peakY - crossPeakY) / slope)
+            const zValleyAtCx = Math.max(zPeakMin, pz + (peakY - yCrossAtCx) / slope)
+            const cheekTrim = matchedValleyRay ? matchedValleyRay.valleyWidthM * 0.45 : 0.019
+            const valleyRun = Math.max(0, zValleyAtCx - pz - cheekTrim)
+            if (valleyRun < southRunEff - 0.03) {
+              southRunEff = valleyRun
+              isSouthJack = true
+              if (matchedValleyRay) {
+                matchedValleyRafterId =
+                  (cx <= crossRidgeX ? matchedValleyRay.westValleyId : matchedValleyRay.eastValleyId) ?? null
+              }
+            }
           }
         }
         const gableRafterDropY = Math.max(0.06, (0.184 / 2) * Math.hypot(1, slope) - 0.035)
+        const jackRafterDropY = matchedValleyRay
+          ? Math.min(matchedValleyRay.valleyDropY, Math.max(gableRafterDropY, (0.184 / 2) * Math.hypot(1, slope) + 0.01))
+          : gableRafterDropY
+        const southRafterDropY = isSouthJack ? jackRafterDropY : gableRafterDropY
         if (southRunEff > 0.18) {
           const sRunTrim = Math.max(0.15, southRunEff - (isSouthJack ? 0 : 0.03))
-          pushRoofSeg(
-            isSouthJack ? 'jack-rafter' : 'common-rafter',
-            'standard-roof',
-            'stud-rafter',
-            'syp-2x8',
-            '2x8',
-            [cx, peakY - gableRafterDropY, pz],
-            [cx, peakY - sRunTrim * slope - gableRafterDropY, pz + sRunTrim],
-            0.038,
-            0.184,
-            undefined,
-            'IRC R802.4',
-          )
+          const southA: FramingVec3 = [cx, peakY - southRafterDropY, pz]
+          const southB: FramingVec3 = [cx, peakY - sRunTrim * slope - southRafterDropY, pz + sRunTrim]
+          if (!isSouthJack || isWorldSegClearOfVaults(rotPt(southA), rotPt(southB), 0.184)) {
+            const southRafId = pushRoofSeg(
+              isSouthJack ? 'jack-rafter' : 'common-rafter',
+              'standard-roof',
+              'stud-rafter',
+              'syp-2x8',
+              '2x8',
+              southA,
+              southB,
+              0.038,
+              0.184,
+              undefined,
+              'IRC R802.4',
+            )
+            if (southRafId && isSouthJack && matchedValleyRafterId) {
+              addEdge('BEARS_ON', southRafId, matchedValleyRafterId)
+            }
+          }
         }
 
         // North Rafter (always above vault north-clip clearance)
@@ -3391,9 +4141,23 @@ export function compileStructuralFramingGraph(
           const ctDepthM = 0.14
           const ctTopEdgeY = collarY + (ctDepthM / 2) * Math.hypot(1, slope) + 0.04
           const ctHalfRun = Math.min(collarHalfRun, Math.max(0, (peakY - ctTopEdgeY) / Math.max(0.1, slope)))
-          if (ctTopEdgeY < peakY - 0.02 && ctHalfRun >= 0.22) {
-            const ctA: FramingVec3 = [cx, collarY, pz - Math.min(actualNorth, ctHalfRun)]
-            const ctB: FramingVec3 = [cx, collarY, pz + Math.min(southRunEff, ctHalfRun)]
+          const southEndY = peakY - southRunEff * slope - gableRafterDropY
+          const northEndY = peakY - actualNorth * slope - gableRafterDropY
+          const exactHalfRun = Math.min(
+            ctHalfRun,
+            Math.max(0, (peakY - gableRafterDropY - collarY) / Math.max(0.05, slope)),
+          )
+          const ctNorthRun = Math.min(actualNorth, exactHalfRun)
+          const ctSouthRun = Math.min(southRunEff, exactHalfRun)
+          if (
+            ctTopEdgeY < peakY - 0.02 &&
+            exactHalfRun >= 0.22 &&
+            ctNorthRun + ctSouthRun >= 0.44 &&
+            southEndY <= collarY + 0.05 &&
+            northEndY <= collarY + 0.05
+          ) {
+            const ctA: FramingVec3 = [cx, collarY, pz - ctNorthRun]
+            const ctB: FramingVec3 = [cx, collarY, pz + ctSouthRun]
             pushSecondaryBraceHvacClear(
               'collar-tie',
               'standard-roof',
@@ -3759,35 +4523,153 @@ export function compileStructuralFramingGraph(
         )
       }
 
-      // Gable-End Vertical Stud Framing @ 16" OC on Exposed Gable Ends
+      // Gable-End Rake Top Plates, Bottom Plates & Framed Vertical Studs @ 16" OC on Exposed Gable Ends
       const gableEndXs: number[] = []
       if (!meta.westFlushToWall) gableEndXs.push(px - w / 2 + 0.06)
       if (!meta.eastFlushToWall) gableEndXs.push(px + w / 2 - 0.06)
+      const rakeDepthM = 0.089
+      const rakeWidthM = 0.038
+      const slopeHypGable = Math.hypot(1, slope)
+      const rakeDropY = (rakeDepthM / 2) * slopeHypGable + 0.015
+      const rakeUndersideDropY = rakeDropY + (rakeDepthM / 2) * slopeHypGable
+      const gPlateDepthM = 0.038
+
       for (const gx of gableEndXs) {
-        for (let gz = pz - actualNorth + 0.25; gz <= pz + actualSouth - 0.25; gz += OC) {
-          let topY = peakY - Math.abs(gz - pz) * slope - 0.08
-          if (southCut && gz > pz) {
-            const yCrossAtGx = southCut.crossPeakWorldY - Math.abs(gx - southCut.crossRidgeWorldX) * southCut.crossSlope
-            if (yCrossAtGx > topY + 0.08) {
-              // Inside cross-gable roof overhang zone: still stay below host gable ridge line
-              topY = Math.min(topY, yCrossAtGx - 0.08)
+        const zNorthEnd = pz - actualNorth
+        let zSouthEnd = pz + actualSouth
+        const midWorldCheck = rotPt([gx, ceilingJoistY, pz])
+        if (isInteriorToOtherPitchedRoof(segId, midWorldCheck[0], midWorldCheck[2], ceilingJoistY, peakY - rakeUndersideDropY)) {
+          continue
+        }
+        let yCrossAtGx = Infinity
+        if (southCut && slope > 0.01) {
+          const crossRidgeX = matchedValleyRay ? matchedValleyRay.crossRidgeWorldX : southCut.crossRidgeWorldX
+          const crossPeakY = matchedValleyRay ? matchedValleyRay.effPeakY : southCut.crossPeakWorldY
+          const crossSlp = matchedValleyRay ? matchedValleyRay.crossSlope : southCut.crossSlope
+          const absDxGx = Math.abs(gx - crossRidgeX)
+          const withinCross = matchedValleyRay ? absDxGx <= matchedValleyRay.crossHalfSpan + 0.05 : true
+          if (withinCross) {
+            yCrossAtGx = crossPeakY - absDxGx * crossSlp
+            const zValleyAtGx = pz + (peakY - yCrossAtGx) / slope
+            if (zValleyAtGx < zSouthEnd) {
+              zSouthEnd = Math.max(pz, zValleyAtGx)
             }
           }
-          if (topY > ceilingJoistY + 0.10) {
-            const wStudBase = rotPt([gx, ceilingJoistY, gz])
-            emitVerticalGableStudWithDuctCripples(
-              segId,
-              wStudBase[0],
-              wStudBase[2],
-              ceilingJoistY,
-              topY,
-              'standard-roof',
-              'spf-2x4',
-              '2x4',
-              0.038,
-              0.089,
-            )
+        }
+
+        // Sloped gable-end rake top plates (strictly below roof sheathing plane, capping every gable stud)
+        if (pz - zNorthEnd > 0.16) {
+          pushRoofSeg(
+            'wall-top-plate',
+            'standard-roof',
+            'plate-joist-brace',
+            'spf-2x4',
+            '2x4',
+            [gx, peakY - rakeDropY, pz],
+            [gx, peakY - (pz - zNorthEnd) * slope - rakeDropY, zNorthEnd],
+            rakeWidthM,
+            rakeDepthM,
+            undefined,
+            'IRC R802.4',
+          )
+        }
+        if (zSouthEnd - pz > 0.16) {
+          pushRoofSeg(
+            'wall-top-plate',
+            'standard-roof',
+            'plate-joist-brace',
+            'spf-2x4',
+            '2x4',
+            [gx, peakY - rakeDropY, pz],
+            [gx, peakY - (zSouthEnd - pz) * slope - rakeDropY, zSouthEnd],
+            rakeWidthM,
+            rakeDepthM,
+            undefined,
+            'IRC R802.4',
+          )
+        }
+
+        const spandrelVaultAtGz = (gz: number) => {
+          const wPt = rotPt([gx, ceilingJoistY, gz])
+          for (const v of overlappingVaults) {
+            const onSideWall =
+              Math.abs(wPt[0] - v.spanMin) <= 0.10 || Math.abs(wPt[0] - v.spanMax) <= 0.10
+            const inRun = wPt[2] >= v.runMin - 0.05 && wPt[2] <= v.runMax + 0.05
+            if (onSideWall && inRun) return v
           }
+          return null
+        }
+
+        const baseYAtGz = (gz: number): number => {
+          const sv = spandrelVaultAtGz(gz)
+          return sv ? sv.levelY + sv.plateHeightM : ceilingJoistY + gPlateDepthM
+        }
+
+        const topYAtGz = (gz: number): number => {
+          return peakY - Math.abs(gz - pz) * slope - rakeUndersideDropY
+        }
+
+        // Gable-end bottom plate segments outside vault spandrel walls (spandrels already provide a double top plate)
+        const plateSpans: Array<[number, number]> = []
+        const plateStep = 0.12
+        let curPlateStart: number | null = null
+        for (let pzScan = zNorthEnd + 0.06; pzScan <= zSouthEnd - 0.06; pzScan += plateStep) {
+          const onSpandrel = spandrelVaultAtGz(pzScan) !== null
+          const hasHeight = topYAtGz(pzScan) > ceilingJoistY + gPlateDepthM + 0.06
+          if (!onSpandrel && hasHeight) {
+            if (curPlateStart === null) curPlateStart = pzScan
+          } else if (curPlateStart !== null) {
+            if (pzScan - curPlateStart >= 0.18) plateSpans.push([curPlateStart, pzScan])
+            curPlateStart = null
+          }
+        }
+        if (curPlateStart !== null && zSouthEnd - 0.06 - curPlateStart >= 0.18) {
+          plateSpans.push([curPlateStart, zSouthEnd - 0.06])
+        }
+        for (const [pZa, pZb] of plateSpans) {
+          const wPa = rotPt([gx, ceilingJoistY + gPlateDepthM / 2, pZa])
+          const wPb = rotPt([gx, ceilingJoistY + gPlateDepthM / 2, pZb])
+          for (const [ca, cb] of clipSegmentOutsideHvac(wPa, wPb, hvacGeometry, gPlateDepthM / 2, 0.045, 0.08)) {
+            addSegMember({
+              role: 'wall-bottom-plate',
+              system: 'standard-roof',
+              visualBucket: 'plate-joist-brace',
+              materialClass: 'spf-2x4',
+              nominalSize: '2x4',
+              start: ca,
+              end: cb,
+              widthM: 0.089,
+              depthM: gPlateDepthM,
+              sourceNodeId: segId,
+              codeRef: 'IRC R602.3',
+            })
+          }
+        }
+
+        const gableStuds: Array<{ u: number; baseY: number; topY: number }> = []
+        for (let gz = zNorthEnd + 0.25; gz <= zSouthEnd - 0.05; gz += OC) {
+          if (southCut && gz > pz && gz > zSouthEnd - 0.05) continue
+          const baseY = baseYAtGz(gz)
+          const topY = topYAtGz(gz)
+          if (topY > baseY + 0.10) {
+            gableStuds.push({ u: gz, baseY, topY })
+          }
+        }
+        if (gableStuds.length > 0) {
+          emitFramedGableWallStuds({
+            sourceNodeId: segId,
+            system: 'standard-roof',
+            materialClass: 'spf-2x4',
+            nominalSize: '2x4',
+            studWidthM: 0.038,
+            studDepthM: 0.089,
+            wallPtToWorld: (u, y) => rotPt([gx, y, u]),
+            uMinBound: zNorthEnd + 0.08,
+            uMaxBound: zSouthEnd - 0.05,
+            baseYAtU: baseYAtGz,
+            topYAtU: topYAtGz,
+            studs: gableStuds,
+          })
         }
       }
 
@@ -3866,16 +4748,18 @@ export function compileStructuralFramingGraph(
       const shedRafterDropY = (shedRafterDepthM / 2) * Math.hypot(1, slope) + 0.015
       const shedPlateClearY = yBase + 0.038
       const highPurlinZ = zHigh + 0.04
-      const highPurlinTopY = yHigh - (0.04 + 0.038) * slope - 0.02
-      const highPurlinDepthM = Math.min(0.20, Math.max(0.089, highPurlinTopY - shedPlateClearY))
+      const highPurlinSheathingTopY = yHigh - (0.04 + 0.038) * slope - 0.02
+      const highPurlinDepthM = Math.min(0.20, Math.max(0.089, highPurlinSheathingTopY - shedPlateClearY))
+      const highPurlinCenterY = highPurlinSheathingTopY - highPurlinDepthM / 2
+      const highPurlinTopY = highPurlinCenterY + highPurlinDepthM / 2
       pushRoofSeg(
         'purlin-beam',
         'standard-roof',
         'header-beam',
         'syp-2x10',
         '(2) 2x10',
-        [xStart, highPurlinTopY - highPurlinDepthM / 2, highPurlinZ],
-        [xEnd, highPurlinTopY - highPurlinDepthM / 2, highPurlinZ],
+        [xStart, highPurlinCenterY, highPurlinZ],
+        [xEnd, highPurlinCenterY, highPurlinZ],
         0.076,
         highPurlinDepthM,
       )
@@ -3956,36 +4840,346 @@ export function compileStructuralFramingGraph(
         isShedSegClear,
       )
 
+      const shedWorldToLocal = (wPt: FramingVec3): FramingVec3 => {
+        if (Math.abs(segRot) < 1e-6) return wPt
+        const dx = wPt[0] - px
+        const dz = wPt[2] - pz
+        return [px + dx * cosR - dz * sinR, wPt[1], pz + dx * sinR + dz * cosR]
+      }
+
       const shedJoistCenterY = yBase + 0.06
       const shedJoistDepthM = 0.14
       const minRoofYForJoist = shedJoistCenterY + shedJoistDepthM / 2 + 0.01
+
+      // Emit perimeter 2x6 ceiling rim/band joists along high and low ends of shed ceiling joists
+      const shedRimDepthM = Math.min(shedJoistDepthM, 0.14)
+      const shedRimWidthM = 0.038
+      for (const rimZ of [zHigh + shedRimWidthM / 2, zLowWall - shedRimWidthM / 2]) {
+        const yRoofAtRimOuterZ = yLowWall + (zLowWall - (rimZ + shedRimWidthM / 2)) * slope
+        const maxSafeRimTopY = yRoofAtRimOuterZ - 0.015
+        const availRimDepthM = maxSafeRimTopY - (shedJoistCenterY - shedRimDepthM / 2)
+        if (availRimDepthM < 0.06) continue
+        const effRimDepthM = Math.min(shedRimDepthM, availRimDepthM)
+        const effRimCenterY = shedJoistCenterY - (shedRimDepthM - effRimDepthM) / 2
+        const wRimA = rotPt([xStart, effRimCenterY, rimZ])
+        const wRimB = rotPt([xEnd, effRimCenterY, rimZ])
+        for (const [va, vb] of clipWorldSegOutsideVaults(wRimA, wRimB, shedVaults, 0.25)) {
+          for (const [ha, hb] of clipSegmentOutsideHvac(va, vb, hvacGeometry, effRimDepthM / 2, 0.02, 0.08)) {
+            addSegMember({
+              role: 'rim-joist',
+              system: 'standard-roof',
+              visualBucket: 'plate-joist-brace',
+              materialClass: 'syp-2x8',
+              nominalSize: '2x6',
+              start: ha,
+              end: hb,
+              widthM: shedRimWidthM,
+              depthM: effRimDepthM,
+              sourceNodeId: segId,
+              codeRef: 'IRC R802.5',
+            })
+          }
+        }
+      }
+
       const joistLowInsetZ =
         slope > 1e-4 ? Math.max(0.04, (minRoofYForJoist - yLowWall) / slope) : 0.04
+      const shedJoistZMin = zHigh + 0.04
+      const shedJoistZMax = zLowWall - joistLowInsetZ
 
-      let idx = 0
-      for (let rx = xStart; rx <= xEnd + 0.05; rx += OC) {
-        const cx = Math.min(rx, xEnd)
-        // Clip shed ceiling joists cleanly outside any overlapping vaulted ceiling AND below thin-heel roof slope
-        if (zLowWall - joistLowInsetZ > zHigh + 0.19) {
-          const wJoistA = rotPt([cx, shedJoistCenterY, zHigh + 0.04])
-          const wJoistB = rotPt([cx, shedJoistCenterY, zLowWall - joistLowInsetZ])
-          for (const [ja, jb] of clipWorldSegOutsideVaults(wJoistA, wJoistB, shedVaults, 0.25)) {
-            for (const [hja, hjb] of clipSegmentOutsideHvac(ja, jb, hvacGeometry, 0.019, 0.035, 0.08)) {
-              addSegMember({
-                role: 'ceiling-joist',
-                system: 'standard-roof',
-                visualBucket: 'plate-joist-brace',
-                materialClass: 'syp-2x8',
-                nominalSize: '2x6',
-                start: hja,
-                end: hjb,
-                widthM: 0.038,
-                depthM: shedJoistDepthM,
+      const shedJoistXs: number[] = []
+      for (let rx = xStart; rx < xEnd - 0.04; rx += OC) {
+        shedJoistXs.push(rx)
+      }
+      if (shedJoistXs.length === 0 || xEnd - shedJoistXs[shedJoistXs.length - 1]! > 0.04) {
+        shedJoistXs.push(xEnd)
+      }
+
+      // Unified IRC R802.9 headed ceiling-joist framing for shed roofs (horizontal + vertical ducts & plenums)
+      if (shedJoistZMax > shedJoistZMin + 0.15) {
+        interface ShedCeilingOpening {
+          minX: number
+          maxX: number
+          minZ: number
+          maxZ: number
+        }
+        const shedOpenings: ShedCeilingOpening[] = []
+        const sBandLo = shedJoistCenterY - shedJoistDepthM / 2 - 0.03
+        const sBandHi = shedJoistCenterY + shedJoistDepthM / 2 + 0.03
+        const absCos = Math.abs(cosR)
+        const absSin = Math.abs(sinR)
+
+        for (const hs of hvacGeometry.segments) {
+          if (hs.aabb.maxY < sBandLo || hs.aabb.minY > sBandHi) continue
+          const la = shedWorldToLocal(hs.start)
+          const lb = shedWorldToLocal(hs.end)
+          const wHalfX = (hs.aabb.maxX - hs.aabb.minX - Math.abs(hs.end[0] - hs.start[0])) * 0.5
+          const wHalfZ = (hs.aabb.maxZ - hs.aabb.minZ - Math.abs(hs.end[2] - hs.start[2])) * 0.5
+          const localPadX = Math.max(0.02, wHalfX * absCos + wHalfZ * absSin)
+          const localPadZ = Math.max(0.02, wHalfX * absSin + wHalfZ * absCos)
+          const lMinX = Math.min(la[0], lb[0]) - localPadX
+          const lMaxX = Math.max(la[0], lb[0]) + localPadX
+          const lMinZ = Math.min(la[2], lb[2]) - localPadZ
+          const lMaxZ = Math.max(la[2], lb[2]) + localPadZ
+          if (lMaxX < xStart - 0.1 || lMinX > xEnd + 0.1 || lMaxZ < shedJoistZMin || lMinZ > shedJoistZMax) {
+            continue
+          }
+          const dy = Math.abs(lb[1] - la[1])
+          const dHoriz = Math.hypot(lb[0] - la[0], lb[2] - la[2])
+          if (hs.kind !== 'plenum' && dy >= 0.08) {
+            const halfLocalX =
+              dHoriz < 1e-4
+                ? localPadX
+                : Math.max(0.02, hs.shape === 'rectangular' ? Math.hypot(hs.halfWidthM, hs.halfHeightM) : hs.halfWidthM)
+            const halfLocalZ =
+              dHoriz < 1e-4
+                ? localPadZ
+                : Math.max(0.02, hs.shape === 'rectangular' ? Math.hypot(hs.halfWidthM, hs.halfHeightM) : hs.halfWidthM)
+            const uy = lb[1] - la[1]
+            const tLo = Math.max(0, Math.min(1, (sBandLo - hs.halfHeightM - la[1]) / uy))
+            const tHi = Math.max(0, Math.min(1, (sBandHi + hs.halfHeightM - la[1]) / uy))
+            const x0 = la[0] + (lb[0] - la[0]) * tLo
+            const x1 = la[0] + (lb[0] - la[0]) * tHi
+            const z0 = la[2] + (lb[2] - la[2]) * tLo
+            const z1 = la[2] + (lb[2] - la[2]) * tHi
+            shedOpenings.push({
+              minX: Math.min(x0, x1) - halfLocalX,
+              maxX: Math.max(x0, x1) + halfLocalX,
+              minZ: Math.min(z0, z1) - halfLocalZ,
+              maxZ: Math.max(z0, z1) + halfLocalZ,
+            })
+          } else {
+            shedOpenings.push({ minX: lMinX, maxX: lMaxX, minZ: lMinZ, maxZ: lMaxZ })
+          }
+        }
+
+        let mergedShedOp = true
+        while (mergedShedOp && shedOpenings.length > 1) {
+          mergedShedOp = false
+          outerShedMerge: for (let i = 0; i < shedOpenings.length; i++) {
+            const a = shedOpenings[i]!
+            for (let j = i + 1; j < shedOpenings.length; j++) {
+              const b = shedOpenings[j]!
+              if (
+                a.minX - (OC + 0.10) <= b.maxX &&
+                a.maxX + (OC + 0.10) >= b.minX &&
+                a.minZ - 0.24 <= b.maxZ &&
+                a.maxZ + 0.24 >= b.minZ
+              ) {
+                a.minX = Math.min(a.minX, b.minX)
+                a.maxX = Math.max(a.maxX, b.maxX)
+                a.minZ = Math.min(a.minZ, b.minZ)
+                a.maxZ = Math.max(a.maxZ, b.maxZ)
+                shedOpenings.splice(j, 1)
+                mergedShedOp = true
+                break outerShedMerge
+              }
+            }
+          }
+        }
+
+        interface ShedJoistInterval {
+          readonly zA: number
+          readonly zB: number
+          readonly cutMinHvac: boolean
+          readonly cutMaxHvac: boolean
+        }
+        const shedPreparedJoists: Array<ShedJoistInterval[]> = []
+        const shedUncutTrimmer: boolean[] = []
+
+        for (let jIdx = 0; jIdx < shedJoistXs.length; jIdx++) {
+          const cx = shedJoistXs[jIdx]!
+          const wFullA = rotPt([cx, shedJoistCenterY, shedJoistZMin])
+          const wFullB = rotPt([cx, shedJoistCenterY, shedJoistZMax])
+          const vaultSpans: Array<{ zA: number; zB: number }> = []
+          for (const [va, vb] of clipWorldSegOutsideVaults(wFullA, wFullB, shedVaults, 0.25)) {
+            const la = shedWorldToLocal(va)
+            const lb = shedWorldToLocal(vb)
+            const z0 = Math.min(la[2], lb[2])
+            const z1 = Math.max(la[2], lb[2])
+            if (z1 - z0 >= 0.15) vaultSpans.push({ zA: z0, zB: z1 })
+          }
+
+          const hitOps = shedOpenings
+            .filter((op) => cx >= op.minX - 0.045 && cx <= op.maxX + 0.045)
+            .sort((a, b) => a.minZ - b.minZ)
+          const mergedCuts: Array<{ cutA: number; cutB: number }> = []
+          for (const op of hitOps) {
+            const cutA = op.minZ - 0.08
+            const cutB = op.maxZ + 0.08
+            const last = mergedCuts[mergedCuts.length - 1]
+            if (last && cutA <= last.cutB + 0.02) {
+              if (cutB > last.cutB) last.cutB = cutB
+            } else {
+              mergedCuts.push({ cutA, cutB })
+            }
+          }
+
+          const ivs: ShedJoistInterval[] = []
+          let hadCut = false
+          for (const vs of vaultSpans) {
+            let curStart = vs.zA
+            let startHvac = false
+            for (const mc of mergedCuts) {
+              if (mc.cutB <= curStart || mc.cutA >= vs.zB) continue
+              hadCut = true
+              if (mc.cutA - curStart >= 0.15) {
+                ivs.push({ zA: curStart, zB: mc.cutA, cutMinHvac: startHvac, cutMaxHvac: true })
+              }
+              curStart = Math.max(curStart, mc.cutB)
+              startHvac = true
+            }
+            if (vs.zB - curStart >= 0.15) {
+              ivs.push({ zA: curStart, zB: vs.zB, cutMinHvac: startHvac, cutMaxHvac: false })
+            }
+          }
+          shedPreparedJoists.push(ivs)
+          shedUncutTrimmer.push(!hadCut && ivs.length > 0)
+        }
+
+        const shedTrimmerCanCarryZ = (jIndex: number, zTarget: number): boolean =>
+          Boolean(
+            shedUncutTrimmer[jIndex] &&
+              shedPreparedJoists[jIndex]!.some((iv) => zTarget >= iv.zA - 0.05 && zTarget <= iv.zB + 0.05),
+          )
+
+        interface ShedPlannedHeader {
+          readonly endLocalZ: number
+          readonly hdrXMin: number
+          readonly hdrXMax: number
+          readonly leftTrimmerIdx: number | null
+          readonly rightTrimmerIdx: number | null
+          readonly tailRefs: Array<{ jIdx: number; cx: number }>
+        }
+        const shedPlannedHeaders = new Map<string, ShedPlannedHeader>()
+        const shedTrimmerTailCount = new Map<number, number>()
+
+        for (let jIdx = 0; jIdx < shedJoistXs.length; jIdx++) {
+          const cx = shedJoistXs[jIdx]!
+          for (const iv of shedPreparedJoists[jIdx]!) {
+            for (const [endLocalZ, isCut] of [
+              [iv.zB, iv.cutMaxHvac],
+              [iv.zA, iv.cutMinHvac],
+            ] as const) {
+              if (!isCut) continue
+              let li = jIdx - 1
+              while (li >= 0 && !shedTrimmerCanCarryZ(li, endLocalZ)) li--
+              let ri = jIdx + 1
+              while (ri < shedJoistXs.length && !shedTrimmerCanCarryZ(ri, endLocalZ)) ri++
+              const hdrXMin = li >= 0 ? shedJoistXs[li]! : xStart
+              const hdrXMax = ri < shedJoistXs.length ? shedJoistXs[ri]! : xEnd
+              if (hdrXMax - hdrXMin < 0.18) continue
+              const hdrKey = `${Math.round(endLocalZ * 1000)}:${Math.round(hdrXMin * 1000)}:${Math.round(hdrXMax * 1000)}`
+              let plan = shedPlannedHeaders.get(hdrKey)
+              if (!plan) {
+                plan = {
+                  endLocalZ,
+                  hdrXMin,
+                  hdrXMax,
+                  leftTrimmerIdx: li >= 0 ? li : null,
+                  rightTrimmerIdx: ri < shedJoistXs.length ? ri : null,
+                  tailRefs: [],
+                }
+                shedPlannedHeaders.set(hdrKey, plan)
+              }
+              plan.tailRefs.push({ jIdx, cx })
+            }
+          }
+        }
+
+        for (const plan of shedPlannedHeaders.values()) {
+          if (plan.leftTrimmerIdx !== null) {
+            shedTrimmerTailCount.set(
+              plan.leftTrimmerIdx,
+              (shedTrimmerTailCount.get(plan.leftTrimmerIdx) ?? 0) + plan.tailRefs.length,
+            )
+          }
+          if (plan.rightTrimmerIdx !== null) {
+            shedTrimmerTailCount.set(
+              plan.rightTrimmerIdx,
+              (shedTrimmerTailCount.get(plan.rightTrimmerIdx) ?? 0) + plan.tailRefs.length,
+            )
+          }
+        }
+
+        const shedTrimmerIds = new Map<number, string[]>()
+        const shedTailIds = new Map<string, string>()
+
+        for (let jIdx = 0; jIdx < shedJoistXs.length; jIdx++) {
+          const cx = shedJoistXs[jIdx]!
+          const isDoubled = (shedTrimmerTailCount.get(jIdx) ?? 0) >= 2
+          for (const iv of shedPreparedJoists[jIdx]!) {
+            const tailId = addSegMember({
+              role: 'ceiling-joist',
+              system: 'standard-roof',
+              visualBucket: 'plate-joist-brace',
+              materialClass: 'syp-2x8',
+              nominalSize: isDoubled ? '(2) 2x6' : '2x6',
+              start: rotPt([cx, shedJoistCenterY, iv.zA]),
+              end: rotPt([cx, shedJoistCenterY, iv.zB]),
+              widthM: isDoubled ? 0.076 : 0.038,
+              depthM: shedJoistDepthM,
+              sourceNodeId: segId,
+              codeRef: isDoubled ? 'IRC R802.9' : 'IRC R802.5.1',
+            })
+            if (!tailId) continue
+            if (shedUncutTrimmer[jIdx]) {
+              const list = shedTrimmerIds.get(jIdx) ?? []
+              list.push(tailId)
+              shedTrimmerIds.set(jIdx, list)
+            }
+            if (iv.cutMaxHvac) shedTailIds.set(`${jIdx}:${Math.round(iv.zB * 1000)}`, tailId)
+            if (iv.cutMinHvac) shedTailIds.set(`${jIdx}:${Math.round(iv.zA * 1000)}`, tailId)
+          }
+        }
+
+        for (const plan of shedPlannedHeaders.values()) {
+          const wHdrA = rotPt([plan.hdrXMin, shedJoistCenterY, plan.endLocalZ])
+          const wHdrB = rotPt([plan.hdrXMax, shedJoistCenterY, plan.endLocalZ])
+          if (!shedVaults.every((v) => !measureSegmentVaultIntrusion(wHdrA, wHdrB, v, shedJoistDepthM).intrudes)) {
+            continue
+          }
+          const hdrId = addSegMember({
+            role: 'ceiling-joist',
+            system: 'standard-roof',
+            visualBucket: 'header-beam',
+            materialClass: 'syp-2x8',
+            nominalSize: '(2) 2x6',
+            start: wHdrA,
+            end: wHdrB,
+            widthM: 0.076,
+            depthM: shedJoistDepthM,
+            sourceNodeId: segId,
+            codeRef: 'IRC R802.9',
+          })
+          if (!hdrId) continue
+          for (const tIdx of [plan.leftTrimmerIdx, plan.rightTrimmerIdx]) {
+            if (tIdx === null) continue
+            for (const trimmerId of shedTrimmerIds.get(tIdx) ?? []) {
+              addEdge('BEARS_ON', hdrId, trimmerId)
+            }
+          }
+          for (const tr of plan.tailRefs) {
+            const tailId = shedTailIds.get(`${tr.jIdx}:${Math.round(plan.endLocalZ * 1000)}`)
+            if (!tailId) continue
+            addEdge('BEARS_ON', tailId, hdrId)
+            const hangerPos = rotPt([tr.cx, shedJoistCenterY, plan.endLocalZ])
+            if (shedVaults.every((v) => !measureSegmentVaultIntrusion(hangerPos, hangerPos, v, shedJoistDepthM).intrudes)) {
+              addHardware({
+                sku: 'LUS210',
+                kind: 'joist-hanger',
+                position: hangerPos,
+                attachedMemberIds: [tailId, hdrId],
                 sourceNodeId: segId,
+                codeRef: 'IRC R802.9 / ESR-1781',
               })
             }
           }
         }
+      }
+
+      let idx = 0
+      for (const cx of shedJoistXs) {
         pushRoofSeg(
           'common-rafter',
           'standard-roof',
@@ -4043,25 +5237,261 @@ export function compileStructuralFramingGraph(
       }
 
       if (!meta.openSides) {
+        const shedRakeDepthM = 0.089
+        const shedSlopeHyp = Math.hypot(1, slope)
+        const shedRakeDropY = Math.max(shedRafterDropY, (shedRakeDepthM / 2) * shedSlopeHyp + 0.015)
+        const shedRakeUnderDropY = shedRakeDropY + (shedRakeDepthM / 2) * shedSlopeHyp
+        const shedPlateDepthM = 0.038
+        const shedStudBaseY = yBase + 0.08 + shedPlateDepthM
+
         for (const gx of [xStart, xEnd]) {
+          const topYAtShedZ = (gz: number): number => {
+            const frac = d > 1e-4 ? Math.max(0, Math.min(1, (zLowWall - gz) / d)) : 0
+            return yLowWall + rise * frac - shedRakeUnderDropY
+          }
+
+          // Sloped shed gable-end rake top plate (strictly below roof sheathing plane)
+          if (zLowWall - zHigh > 0.20) {
+            pushRoofSeg(
+              'wall-top-plate',
+              'standard-roof',
+              'plate-joist-brace',
+              'spf-2x4',
+              '2x4',
+              [gx, yHigh - shedRakeDropY, zHigh],
+              [gx, yLowWall - shedRakeDropY, zLowWall],
+              0.038,
+              shedRakeDepthM,
+              undefined,
+              'IRC R802.4',
+            )
+            // Only emit shed gable bottom plate across Z spans where roof underside clears the plate top
+            const minRiseForPlate = Math.max(0, shedStudBaseY + 0.04 - (yLowWall - shedRakeUnderDropY))
+            const zPlateLowBound =
+              rise > 1e-4 ? Math.min(zLowWall - 0.06, zLowWall - (minRiseForPlate / rise) * d) : zHigh
+            if (zPlateLowBound - (zHigh + 0.06) >= 0.16) {
+              const wPa = rotPt([gx, yBase + 0.08 + shedPlateDepthM / 2, zHigh + 0.06])
+              const wPb = rotPt([gx, yBase + 0.08 + shedPlateDepthM / 2, zPlateLowBound])
+              for (const [va, vb] of clipWorldSegOutsideVaults(wPa, wPb, shedVaults, 0.25)) {
+                for (const [ca, cb] of clipSegmentOutsideHvac(va, vb, hvacGeometry, shedPlateDepthM / 2, 0.045, 0.08)) {
+                  addSegMember({
+                    role: 'wall-bottom-plate',
+                    system: 'standard-roof',
+                    visualBucket: 'plate-joist-brace',
+                    materialClass: 'spf-2x4',
+                    nominalSize: '2x4',
+                    start: ca,
+                    end: cb,
+                    widthM: 0.089,
+                    depthM: shedPlateDepthM,
+                    sourceNodeId: segId,
+                    codeRef: 'IRC R602.3',
+                  })
+                }
+              }
+            }
+          }
+
+          const shedStuds: Array<{ u: number; baseY: number; topY: number }> = []
           for (let frac = 0.15; frac <= 0.85; frac += 0.18) {
             const gz = zLowWall + (zHigh - zLowWall) * frac
-            const topY = yLowWall + rise * frac - 0.08
-            if (topY > yBase + 0.18) {
-              const wStudBase = rotPt([gx, yBase + 0.08, gz])
-              emitVerticalGableStudWithDuctCripples(
-                segId,
-                wStudBase[0],
-                wStudBase[2],
-                yBase + 0.08,
-                topY,
-                'standard-roof',
-                'spf-2x4',
-                '2x4',
-                0.038,
-                0.089,
-              )
+            const topY = topYAtShedZ(gz)
+            if (topY > shedStudBaseY + 0.08) {
+              shedStuds.push({ u: gz, baseY: shedStudBaseY, topY })
             }
+          }
+          if (shedStuds.length > 0) {
+            emitFramedGableWallStuds({
+              sourceNodeId: segId,
+              system: 'standard-roof',
+              materialClass: 'spf-2x4',
+              nominalSize: '2x4',
+              studWidthM: 0.038,
+              studDepthM: 0.089,
+              wallPtToWorld: (u, y) => rotPt([gx, y, u]),
+              uMinBound: zHigh + 0.08,
+              uMaxBound: zLowWall - 0.08,
+              baseYAtU: () => shedStudBaseY,
+              topYAtU: topYAtShedZ,
+              studs: shedStuds,
+            })
+          }
+        }
+      }
+      continue
+    }
+
+    if (seg.roofType === 'flat') {
+      // --- FLAT ROOF FRAMING (Supports arbitrary seg.rotation!) ---
+      const xMin = px - w / 2 + 0.04
+      const xMax = px + w / 2 - 0.04
+      const zMin = pz - d / 2 + 0.04
+      const zMax = pz + d / 2 - 0.04
+      if (xMax - xMin < 0.25 || zMax - zMin < 0.25) continue
+
+      const flatJoistDepthM = 0.235
+      const flatRimWidthM = 0.038
+      const flatY = yBase + Math.max(0.14, wallH) - 0.12
+
+      const flatCorners = [
+        rotPt([xMin, yBase, zMin]),
+        rotPt([xMax, yBase, zMin]),
+        rotPt([xMin, yBase, zMax]),
+        rotPt([xMax, yBase, zMax]),
+      ]
+      let fMinX = Infinity
+      let fMaxX = -Infinity
+      let fMinZ = Infinity
+      let fMaxZ = -Infinity
+      for (const fc of flatCorners) {
+        if (fc[0] < fMinX) fMinX = fc[0]
+        if (fc[0] > fMaxX) fMaxX = fc[0]
+        if (fc[2] < fMinZ) fMinZ = fc[2]
+        if (fc[2] > fMaxZ) fMaxZ = fc[2]
+      }
+      const flatVaults = findOverlappingVaults(fMinX, fMaxX, fMinZ, fMaxZ)
+
+      const ptToRimSegDist3 = (p: FramingVec3, a: FramingVec3, b: FramingVec3): number => {
+        const vx = b[0] - a[0]
+        const vy = b[1] - a[1]
+        const vz = b[2] - a[2]
+        const len2 = vx * vx + vy * vy + vz * vz
+        if (len2 < 1e-10) return Math.hypot(p[0] - a[0], p[1] - a[1], p[2] - a[2])
+        const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * vx + (p[1] - a[1]) * vy + (p[2] - a[2]) * vz) / len2))
+        return Math.hypot(p[0] - (a[0] + vx * t), p[1] - (a[1] + vy * t), p[2] - (a[2] + vz * t))
+      }
+
+      type FlatRimSeg = { id: string; start: FramingVec3; end: FramingVec3 }
+      const emitFlatRim = (la: FramingVec3, lb: FramingVec3): FlatRimSeg[] => {
+        const segs: FlatRimSeg[] = []
+        const wa = rotPt(la)
+        const wb = rotPt(lb)
+        for (const [va, vb] of clipWorldSegOutsideVaults(wa, wb, flatVaults, flatJoistDepthM)) {
+          for (const [ha, hb] of clipSegmentOutsideHvac(va, vb, hvacGeometry, flatJoistDepthM / 2, 0.02, 0.08)) {
+            const rid = addSegMember({
+              role: 'rim-joist',
+              system: 'standard-roof',
+              visualBucket: 'plate-joist-brace',
+              materialClass: 'syp-2x10',
+              nominalSize: '2x10',
+              start: ha,
+              end: hb,
+              widthM: flatRimWidthM,
+              depthM: flatJoistDepthM,
+              sourceNodeId: segId,
+              codeRef: 'IRC R802.2',
+            })
+            if (rid) segs.push({ id: rid, start: ha, end: hb })
+          }
+        }
+        return segs
+      }
+
+      const wireFlatJoistBearing = (jid: string, ha: FramingVec3, hb: FramingVec3, rims: FlatRimSeg[]): void => {
+        for (const rim of rims) {
+          if (ptToRimSegDist3(ha, rim.start, rim.end) <= 0.10 || ptToRimSegDist3(hb, rim.start, rim.end) <= 0.10) {
+            addEdge('BEARS_ON', jid, rim.id)
+          }
+        }
+      }
+
+      const northRimSegs = emitFlatRim([xMin, flatY, zMin], [xMax, flatY, zMin])
+      const southRimSegs = emitFlatRim([xMin, flatY, zMax], [xMax, flatY, zMax])
+      const westRimSegs = emitFlatRim([xMin, flatY, zMin + flatRimWidthM], [xMin, flatY, zMax - flatRimWidthM])
+      const eastRimSegs = emitFlatRim([xMax, flatY, zMin + flatRimWidthM], [xMax, flatY, zMax - flatRimWidthM])
+
+      const spanAlongZ = d <= w
+      const joistStep = OC
+      if (spanAlongZ) {
+        for (let jx = xMin + joistStep; jx < xMax - 0.08; jx += joistStep) {
+          const wa = rotPt([jx, flatY, zMin + flatRimWidthM])
+          const wb = rotPt([jx, flatY, zMax - flatRimWidthM])
+          for (const [va, vb] of clipWorldSegOutsideVaults(wa, wb, flatVaults, flatJoistDepthM)) {
+            for (const [ha, hb] of clipSegmentOutsideHvac(va, vb, hvacGeometry, flatJoistDepthM / 2, 0.02, 0.08)) {
+              const jid = addSegMember({
+                role: 'ceiling-joist',
+                system: 'standard-roof',
+                visualBucket: 'stud-rafter',
+                materialClass: 'syp-2x10',
+                nominalSize: '2x10',
+                start: ha,
+                end: hb,
+                widthM: 0.038,
+                depthM: flatJoistDepthM,
+                sourceNodeId: segId,
+                codeRef: 'IRC R802.2',
+              })
+              if (jid) {
+                wireFlatJoistBearing(jid, ha, hb, northRimSegs)
+                wireFlatJoistBearing(jid, ha, hb, southRimSegs)
+              }
+            }
+          }
+        }
+        const zMidFlat = (zMin + zMax) / 2
+        const bWa = rotPt([xMin + flatRimWidthM, flatY, zMidFlat])
+        const bWb = rotPt([xMax - flatRimWidthM, flatY, zMidFlat])
+        for (const [va, vb] of clipWorldSegOutsideVaults(bWa, bWb, flatVaults, flatJoistDepthM)) {
+          for (const [ha, hb] of clipSegmentOutsideHvac(va, vb, hvacGeometry, flatJoistDepthM / 2, 0.02, 0.08)) {
+            addSegMember({
+              role: 'lateral-strongback',
+              system: 'standard-roof',
+              visualBucket: 'plate-joist-brace',
+              materialClass: 'syp-2x10',
+              nominalSize: '2x10',
+              start: ha,
+              end: hb,
+              widthM: 0.038,
+              depthM: flatJoistDepthM,
+              sourceNodeId: segId,
+              codeRef: 'IRC R802.8',
+            })
+          }
+        }
+      } else {
+        for (let jz = zMin + joistStep; jz < zMax - 0.08; jz += joistStep) {
+          const wa = rotPt([xMin + flatRimWidthM, flatY, jz])
+          const wb = rotPt([xMax - flatRimWidthM, flatY, jz])
+          for (const [va, vb] of clipWorldSegOutsideVaults(wa, wb, flatVaults, flatJoistDepthM)) {
+            for (const [ha, hb] of clipSegmentOutsideHvac(va, vb, hvacGeometry, flatJoistDepthM / 2, 0.02, 0.08)) {
+              const jid = addSegMember({
+                role: 'ceiling-joist',
+                system: 'standard-roof',
+                visualBucket: 'stud-rafter',
+                materialClass: 'syp-2x10',
+                nominalSize: '2x10',
+                start: ha,
+                end: hb,
+                widthM: 0.038,
+                depthM: flatJoistDepthM,
+                sourceNodeId: segId,
+                codeRef: 'IRC R802.2',
+              })
+              if (jid) {
+                wireFlatJoistBearing(jid, ha, hb, westRimSegs)
+                wireFlatJoistBearing(jid, ha, hb, eastRimSegs)
+              }
+            }
+          }
+        }
+        const xMidFlat = (xMin + xMax) / 2
+        const bWa = rotPt([xMidFlat, flatY, zMin + flatRimWidthM])
+        const bWb = rotPt([xMidFlat, flatY, zMax - flatRimWidthM])
+        for (const [va, vb] of clipWorldSegOutsideVaults(bWa, bWb, flatVaults, flatJoistDepthM)) {
+          for (const [ha, hb] of clipSegmentOutsideHvac(va, vb, hvacGeometry, flatJoistDepthM / 2, 0.02, 0.08)) {
+            addSegMember({
+              role: 'lateral-strongback',
+              system: 'standard-roof',
+              visualBucket: 'plate-joist-brace',
+              materialClass: 'syp-2x10',
+              nominalSize: '2x10',
+              start: ha,
+              end: hb,
+              widthM: 0.038,
+              depthM: flatJoistDepthM,
+              sourceNodeId: segId,
+              codeRef: 'IRC R802.8',
+            })
           }
         }
       }
@@ -4077,95 +5507,126 @@ export function compileStructuralFramingGraph(
     const yBase = y0 + vault.baseWallHeightM
     const yPlate = y0 + vault.plateHeightM
     const ySpring = y0 + vault.interiorSpringlineM
+    const ySeat = yPlate + 0.072
     const coveredZs = coveredVaultCollarZs.get(vault.nodeId) ?? []
     const crossRanges = coveredVaultRafterRanges.get(vault.nodeId) ?? []
 
-    // 4A. Cathedral Ceiling Rafters & Collar Ties @ 16" OC for every vault bay not already framed by a cross-gable
-    for (let vz = vault.runMin + 0.16; vz <= vault.runMax - 0.12; vz += OC) {
-      const band = getVaultFlatBandAtZ(vz, vault)
-      const ctY = y0 + band.yPeakAtZ + 0.115
-      const alreadyHasCollar = coveredZs.some((cz) => Math.abs(cz - vz) < OC * 0.55)
-      const insideCrossGable = crossRanges.some((r) => vz >= r.zMin - 0.08 && vz <= r.zMax + 0.08)
-
-      let westRafId: string | null = null
-      let eastRafId: string | null = null
-      if (!insideCrossGable) {
-        // Sloped 2×8 cathedral ceiling rafters bearing on West & East 10'-5.5" side plates up to collar-tie breaks!
-        westRafId = addSegMember({
-          role: 'cathedral-rafter',
-          system: 'vault-framing',
-          visualBucket: 'stud-rafter',
-          materialClass: 'syp-2x8',
-          nominalSize: '2x8',
-          start: [vault.spanMin, ySpring + 0.115, vz],
-          end: [band.xLeft, ctY, vz],
-          widthM: 0.038,
-          depthM: 0.184,
-          sourceNodeId: vault.nodeId,
-          vaultId: vault.nodeId,
-          codeRef: 'IRC R802.4',
-        })
-        eastRafId = addSegMember({
-          role: 'cathedral-rafter',
-          system: 'vault-framing',
-          visualBucket: 'stud-rafter',
-          materialClass: 'syp-2x8',
-          nominalSize: '2x8',
-          start: [vault.spanMax, ySpring + 0.115, vz],
-          end: [band.xRight, ctY, vz],
-          widthM: 0.038,
-          depthM: 0.184,
-          sourceNodeId: vault.nodeId,
-          vaultId: vault.nodeId,
-          codeRef: 'IRC R802.4',
-        })
+    // Pre-scan axis-aligned cross-gable valleys overlapping this vault so lower valley-to-spandrel
+    // cathedral tail rafters can terminate cleanly on the valley rafter inside the roof envelope.
+    type VaultCrossValleyEnv = {
+      ridgeX: number
+      crossHalfSpan: number
+      crossSlope: number
+      crossEffPeakY: number
+      crossRafterDropY: number
+      hostRidgeZ: number
+      hostPeakY: number
+      hostSlope: number
+      hostRafterDropY: number
+      projSign: number
+      zPeakHit: number
+      zFront: number
+      westValleyId: string | null
+      eastValleyId: string | null
+    }
+    const crossValleyEnvs: VaultCrossValleyEnv[] = []
+    for (const rSeg of roofSegs) {
+      if (rSeg.roofType !== 'gable') continue
+      const rPose = resolveRoofSegWorldPose(rSeg)
+      // Cross-gables running along Z have rotation ~ ±PI/2 (|sinR| > 0.9)
+      if (Math.abs(Math.sin(rPose.rot)) < 0.9) continue
+      const rW = Math.max(0.2, finiteOr(rSeg.width, 4))
+      const rD = Math.max(0.2, finiteOr(rSeg.depth, 8))
+      const crossHalfSpan = rD / 2
+      if (
+        Math.min(rPose.px + crossHalfSpan, vault.spanMax) -
+          Math.max(rPose.px - crossHalfSpan, vault.spanMin) <=
+        0.25
+      ) {
+        continue
       }
+      const crossSlope = Math.max(0.01, Math.tan((Math.max(0.5, Math.min(80, finiteOr(rSeg.pitch, 45))) * Math.PI) / 180))
+      const crossWallH = Math.max(0, finiteOr(rSeg.wallHeight, 0.02))
+      const crossBasePeakY = rPose.yBase + crossWallH + crossHalfSpan * crossSlope
+      const crossRafterDropY = (0.184 / 2) * Math.hypot(1, crossSlope) + 0.01
 
-      if (!alreadyHasCollar && band.xRight - band.xLeft > 0.25) {
-        const ctId = addSegMember({
-          role: 'collar-tie',
-          system: 'vault-framing',
-          visualBucket: 'plate-joist-brace',
-          materialClass: 'syp-2x8',
-          nominalSize: '2x8',
-          start: [band.xLeft, ctY, vz],
-          end: [band.xRight, ctY, vz],
-          widthM: 0.038,
-          depthM: 0.184,
-          sourceNodeId: vault.nodeId,
-          vaultId: vault.nodeId,
-          codeRef: 'IRC R802.4.6',
-        })
-        if (ctId) {
-          if (westRafId) addEdge('RESISTS_THRUST', ctId, westRafId)
-          if (eastRafId) addEdge('RESISTS_THRUST', ctId, eastRafId)
-          addHardware({
-            sku: 'LSSU28',
-            kind: 'sloped-hanger',
-            position: [band.xLeft, ctY, vz],
-            attachedMemberIds: [ctId, ...(westRafId ? [westRafId] : [])],
-            sourceNodeId: vault.nodeId,
-            vaultId: vault.nodeId,
-            codeRef: 'IRC R802.3.1 / ESR-1545',
-          })
-          addHardware({
-            sku: 'LSSU28',
-            kind: 'sloped-hanger',
-            position: [band.xRight, ctY, vz],
-            attachedMemberIds: [ctId, ...(eastRafId ? [eastRafId] : [])],
-            sourceNodeId: vault.nodeId,
-            vaultId: vault.nodeId,
-            codeRef: 'IRC R802.3.1 / ESR-1545',
-          })
+      // Match host gable (running along X, |cosR| > 0.9) overlapping the same vault
+      let hostPoseZ = vault.runMin
+      let hostPeakY = crossBasePeakY + 0.3
+      let hostSlope = 7 / 12
+      for (const hSeg of roofSegs) {
+        if (hSeg.id === rSeg.id || hSeg.roofType !== 'gable') continue
+        const hPose = resolveRoofSegWorldPose(hSeg)
+        if (Math.abs(Math.cos(hPose.rot)) < 0.9) continue
+        const hW = Math.max(0.2, finiteOr(hSeg.width, 4))
+        const hD = Math.max(0.2, finiteOr(hSeg.depth, 8))
+        if (
+          Math.min(hPose.px + hW / 2, vault.spanMax) - Math.max(hPose.px - hW / 2, vault.spanMin) > 0.25 &&
+          Math.min(hPose.pz + hD / 2, vault.runMax) - Math.max(hPose.pz - hD / 2, vault.runMin) > 0.25
+        ) {
+          hostPoseZ = hPose.pz
+          hostSlope = Math.max(0.01, Math.tan((Math.max(0.5, Math.min(80, finiteOr(hSeg.pitch, 30.25))) * Math.PI) / 180))
+          hostPeakY = hPose.yBase + Math.max(0, finiteOr(hSeg.wallHeight, 0.02)) + (hD / 2) * hostSlope
+          break
         }
       }
+      const hostRafterDropY = (0.184 / 2) * Math.hypot(1, hostSlope) + 0.01
+      const projSign = rPose.pz >= hostPoseZ ? 1 : -1
+
+      // Recover exact crossEffPeakY (including any vaultRafterLiftM) and valley member IDs from emitted valley rafters
+      const segValleys = members.filter(
+        (m) => m.sourceNodeId === String(rSeg.id) && m.role === 'valley-rafter' && m.start && m.end,
+      )
+      if (segValleys.length === 0) continue
+      let westValleyId: string | null = null
+      let eastValleyId: string | null = null
+      let zPeakHit = hostPoseZ + projSign * Math.max(0.02, (hostPeakY - crossBasePeakY) / hostSlope)
+      let crossEffPeakY = crossBasePeakY
+      let bestHighY = -Infinity
+      for (const vm of segValleys) {
+        const s = vm.start!
+        const e = vm.end!
+        const midX = (s[0] + e[0]) / 2
+        if (midX < rPose.px) westValleyId = vm.id
+        else eastValleyId = vm.id
+        const highPt = s[1] >= e[1] ? s : e
+        if (highPt[1] > bestHighY) {
+          bestHighY = highPt[1]
+          zPeakHit = highPt[2]
+          // Host roof plane at zPeakHit gives exact sheathing intersection peak
+          const derivedPeak = hostPeakY - Math.abs(zPeakHit - hostPoseZ) * hostSlope
+          if (Math.abs(derivedPeak - crossBasePeakY) < 0.35) {
+            crossEffPeakY = derivedPeak
+          }
+        }
+      }
+      const zFront = rPose.pz + projSign * (rW / 2)
+      crossValleyEnvs.push({
+        ridgeX: rPose.px,
+        crossHalfSpan,
+        crossSlope,
+        crossEffPeakY,
+        crossRafterDropY,
+        hostRidgeZ: hostPoseZ,
+        hostPeakY,
+        hostSlope,
+        hostRafterDropY,
+        projSign,
+        zPeakHit,
+        zFront,
+        westValleyId,
+        eastValleyId,
+      })
     }
 
-    // 4B. West & East Clerestory Spandrel Walls (from 9'-0" base wall plate up to 10'-5.5" vaulted springline plate!)
+    // 4B (emitted before 4A so 4A cathedral rafters can wire BEARS_ON directly to the spandrel double top plates):
+    // West & East Clerestory Spandrel Walls (from 9'-0" base wall plate up to 10'-5.5" vaulted springline plate!)
+    let westSpandrelTopPlateId: string | null = null
+    let eastSpandrelTopPlateId: string | null = null
     if (yPlate - yBase > 0.06) {
       const spandrelH = yPlate - yBase
       const studH = Math.max(0.08, spandrelH - 0.114)
-      for (const sx of [vault.spanMin, vault.spanMax]) {
+      for (const [sideIdx, sx] of ([vault.spanMin, vault.spanMax] as const).entries()) {
         // Bottom transition plate + double top plate at vaulted springline
         addSegMember({
           role: 'vault-spandrel-plate',
@@ -4181,7 +5642,7 @@ export function compileStructuralFramingGraph(
           vaultId: vault.nodeId,
           codeRef: 'IRC R602.3.2',
         })
-        addSegMember({
+        const topPlateId = addSegMember({
           role: 'vault-spandrel-plate',
           system: 'vault-framing',
           visualBucket: 'plate-joist-brace',
@@ -4195,6 +5656,9 @@ export function compileStructuralFramingGraph(
           vaultId: vault.nodeId,
           codeRef: 'IRC R602.3.2',
         })
+        if (sideIdx === 0) westSpandrelTopPlateId = topPlateId
+        else eastSpandrelTopPlateId = topPlateId
+
         for (let sz = vault.runMin + 0.06; sz <= vault.runMax - 0.04; sz += OC) {
           addSegMember({
             role: 'vault-spandrel-stud',
@@ -4209,6 +5673,197 @@ export function compileStructuralFramingGraph(
             sourceNodeId: vault.nodeId,
             vaultId: vault.nodeId,
             codeRef: 'IRC R602.3',
+          })
+        }
+      }
+    }
+
+    // 4A. Cathedral Ceiling Rafters & Collar Ties @ 16" OC for every vault bay
+    // (Eliminates the dead zone where cross-gable rafters do not yet reach ctY, and frames
+    // lower valley-to-spandrel cathedral tail rafters outside the valley triangle!)
+    for (let vz = vault.runMin + 0.16; vz <= vault.runMax - 0.12; vz += OC) {
+      const band = getVaultFlatBandAtZ(vz, vault)
+      const ctY = y0 + band.yPeakAtZ + 0.115
+      const alreadyHasCollar = coveredZs.some((cz) => Math.abs(cz - vz) < OC * 0.55)
+      const matchingRange = crossRanges.find((r) => vz >= r.zMin - 0.08 && vz <= r.zMax + 0.08)
+
+      // Determine active cross-gable valley geometry at vz (if any) and verify whether
+      // the cross-gable's upper cathedral rafters ACTUALLY descend down to ctY at this vz!
+      const activeEnv = crossValleyEnvs.find((env) => {
+        const zLo = Math.min(env.zPeakHit, env.zFront)
+        const zHi = Math.max(env.zPeakHit, env.zFront)
+        return vz >= zLo - 0.04 && vz <= zHi + 0.04
+      })
+
+      let crossReachesCtY = Boolean(matchingRange)
+      let maxDxAtZ = Infinity
+      if (activeEnv) {
+        const distFromHit = Math.max(0, (vz - activeEnv.zPeakHit) * activeEnv.projSign)
+        maxDxAtZ = Math.min(
+          activeEnv.crossHalfSpan,
+          (distFromHit * activeEnv.hostSlope) / Math.max(0.05, activeEnv.crossSlope),
+        )
+        const crossRafterMinYAtZ =
+          activeEnv.crossEffPeakY - maxDxAtZ * activeEnv.crossSlope - activeEnv.crossRafterDropY
+        if (!matchingRange || crossRafterMinYAtZ > ctY + 0.05) {
+          crossReachesCtY = false
+        }
+      }
+
+      let westRafId: string | null = null
+      let eastRafId: string | null = null
+
+      if (!crossReachesCtY) {
+        // Full sloped 2x8 cathedral ceiling rafters bearing on West & East spandrel double top plates up to ctY!
+        westRafId = addSegMember({
+          role: 'cathedral-rafter',
+          system: 'vault-framing',
+          visualBucket: 'stud-rafter',
+          materialClass: 'syp-2x8',
+          nominalSize: '2x8',
+          start: [vault.spanMin, ySeat, vz],
+          end: [band.xLeft, ctY, vz],
+          widthM: 0.038,
+          depthM: 0.184,
+          sourceNodeId: vault.nodeId,
+          vaultId: vault.nodeId,
+          codeRef: 'IRC R802.4',
+        })
+        if (westRafId && westSpandrelTopPlateId) {
+          addEdge('BEARS_ON', westRafId, westSpandrelTopPlateId)
+        }
+
+        eastRafId = addSegMember({
+          role: 'cathedral-rafter',
+          system: 'vault-framing',
+          visualBucket: 'stud-rafter',
+          materialClass: 'syp-2x8',
+          nominalSize: '2x8',
+          start: [vault.spanMax, ySeat, vz],
+          end: [band.xRight, ctY, vz],
+          widthM: 0.038,
+          depthM: 0.184,
+          sourceNodeId: vault.nodeId,
+          vaultId: vault.nodeId,
+          codeRef: 'IRC R802.4',
+        })
+        if (eastRafId && eastSpandrelTopPlateId) {
+          addEdge('BEARS_ON', eastRafId, eastSpandrelTopPlateId)
+        }
+      } else if (activeEnv) {
+        // Cross-gable upper cathedral rafters cover [ridgeX - maxDxAtZ .. ridgeX + maxDxAtZ].
+        // Emit lower valley-to-spandrel cathedral tail rafters outside the valley triangle,
+        // clamped strictly inside the host/cross roof envelope and outside vault drywall!
+        const valleyWestX = activeEnv.ridgeX - maxDxAtZ
+        const valleyEastX = activeEnv.ridgeX + maxDxAtZ
+        const hostRoofMaxCenterY =
+          activeEnv.hostPeakY - Math.abs(vz - activeEnv.hostRidgeZ) * activeEnv.hostSlope - activeEnv.hostRafterDropY
+        const crossValleyCenterY =
+          activeEnv.crossEffPeakY - maxDxAtZ * activeEnv.crossSlope - activeEnv.crossRafterDropY
+
+        const clampTailEndY = (vx: number): number => {
+          const dryY = y0 + sampleVaultCeilingSurface(vx, vz, vault).heightM + 0.105
+          const envMaxY = Math.min(hostRoofMaxCenterY, crossValleyCenterY + 0.02)
+          return Math.min(envMaxY, Math.max(dryY, crossValleyCenterY))
+        }
+
+        if (valleyWestX > vault.spanMin + 0.18) {
+          const endWestX = Math.min(band.xLeft, valleyWestX)
+          if (endWestX > vault.spanMin + 0.18) {
+            const valleyWestY = clampTailEndY(endWestX)
+            const dryWestMid =
+              y0 + sampleVaultCeilingSurface((vault.spanMin + endWestX) / 2, vz, vault).heightM + 0.095
+            const midCenterY = (ySeat + valleyWestY) / 2
+            if (valleyWestY > ySeat + 0.05 && midCenterY >= dryWestMid - 0.01) {
+              const wTailId = addSegMember({
+                role: 'cathedral-rafter',
+                system: 'vault-framing',
+                visualBucket: 'stud-rafter',
+                materialClass: 'syp-2x8',
+                nominalSize: '2x8',
+                start: [vault.spanMin, ySeat, vz],
+                end: [endWestX, valleyWestY, vz],
+                widthM: 0.038,
+                depthM: 0.184,
+                sourceNodeId: vault.nodeId,
+                vaultId: vault.nodeId,
+                codeRef: 'IRC R802.4',
+              })
+              if (wTailId) {
+                if (westSpandrelTopPlateId) addEdge('BEARS_ON', wTailId, westSpandrelTopPlateId)
+                if (activeEnv.westValleyId) addEdge('BEARS_ON', wTailId, activeEnv.westValleyId)
+              }
+            }
+          }
+        }
+
+        if (valleyEastX < vault.spanMax - 0.18) {
+          const endEastX = Math.max(band.xRight, valleyEastX)
+          if (endEastX < vault.spanMax - 0.18) {
+            const valleyEastY = clampTailEndY(endEastX)
+            const dryEastMid =
+              y0 + sampleVaultCeilingSurface((vault.spanMax + endEastX) / 2, vz, vault).heightM + 0.095
+            const midCenterY = (ySeat + valleyEastY) / 2
+            if (valleyEastY > ySeat + 0.05 && midCenterY >= dryEastMid - 0.01) {
+              const eTailId = addSegMember({
+                role: 'cathedral-rafter',
+                system: 'vault-framing',
+                visualBucket: 'stud-rafter',
+                materialClass: 'syp-2x8',
+                nominalSize: '2x8',
+                start: [vault.spanMax, ySeat, vz],
+                end: [endEastX, valleyEastY, vz],
+                widthM: 0.038,
+                depthM: 0.184,
+                sourceNodeId: vault.nodeId,
+                vaultId: vault.nodeId,
+                codeRef: 'IRC R802.4',
+              })
+              if (eTailId) {
+                if (eastSpandrelTopPlateId) addEdge('BEARS_ON', eTailId, eastSpandrelTopPlateId)
+                if (activeEnv.eastValleyId) addEdge('BEARS_ON', eTailId, activeEnv.eastValleyId)
+              }
+            }
+          }
+        }
+      }
+
+      // STRICT INVARIANT: NEVER emit a collar-tie or LSSU28 hanger unless BOTH westRafId AND eastRafId exist!
+      if (westRafId && eastRafId && !alreadyHasCollar && band.xRight - band.xLeft > 0.25) {
+        const ctId = addSegMember({
+          role: 'collar-tie',
+          system: 'vault-framing',
+          visualBucket: 'plate-joist-brace',
+          materialClass: 'syp-2x8',
+          nominalSize: '2x8',
+          start: [band.xLeft, ctY, vz],
+          end: [band.xRight, ctY, vz],
+          widthM: 0.038,
+          depthM: 0.184,
+          sourceNodeId: vault.nodeId,
+          vaultId: vault.nodeId,
+          codeRef: 'IRC R802.4.6',
+        })
+        if (ctId) {
+          addEdge('RESISTS_THRUST', ctId, westRafId)
+          addEdge('RESISTS_THRUST', ctId, eastRafId)
+          addHardware({
+            sku: 'LSSU28',
+            kind: 'sloped-hanger',
+            position: [band.xLeft, ctY, vz],
+            attachedMemberIds: [ctId, westRafId],
+            sourceNodeId: vault.nodeId,
+            vaultId: vault.nodeId,
+            codeRef: 'IRC R802.3.1 / ESR-1545',
+          })
+          addHardware({
+            sku: 'LSSU28',
+            kind: 'sloped-hanger',
+            position: [band.xRight, ctY, vz],
+            attachedMemberIds: [ctId, eastRafId],
+            sourceNodeId: vault.nodeId,
+            vaultId: vault.nodeId,
+            codeRef: 'IRC R802.3.1 / ESR-1545',
           })
         }
       }
@@ -4374,10 +6029,177 @@ export function compileStructuralFramingGraph(
   }
 
   // =========================================================================
+  // 4b. SPATIAL-GRAPH MULTI-ROOF 45/90-DEG VALLEY RAFTERS
+  // =========================================================================
+  const sgValleys = opts.spatialGraph?.valleySegments
+  if (sgValleys && sgValleys.length > 0) {
+    const ptDist3 = (a: FramingVec3, b: FramingVec3): number =>
+      Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    const ptSegDist3 = (p: FramingVec3, a: FramingVec3, b: FramingVec3): number => {
+      const abx = b[0] - a[0]
+      const aby = b[1] - a[1]
+      const abz = b[2] - a[2]
+      const lenSq = abx * abx + aby * aby + abz * abz
+      if (lenSq < 1e-8) return ptDist3(p, a)
+      const t = Math.max(
+        0,
+        Math.min(1, ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby + (p[2] - a[2]) * abz) / lenSq),
+      )
+      return Math.hypot(p[0] - (a[0] + t * abx), p[1] - (a[1] + t * aby), p[2] - (a[2] + t * abz))
+    }
+
+    const existingValleys = members.filter(
+      (m) => m.role === 'valley-rafter' && m.geomKind === 'segment' && m.start && m.end,
+    )
+    const candidateRafters = members.filter(
+      (m) =>
+        (m.role === 'common-rafter' || m.role === 'jack-rafter') &&
+        m.geomKind === 'segment' &&
+        m.start &&
+        m.end,
+    )
+
+    for (const val of sgValleys) {
+      const { start, end } = val
+      if (
+        !Number.isFinite(start[0]) ||
+        !Number.isFinite(start[1]) ||
+        !Number.isFinite(start[2]) ||
+        !Number.isFinite(end[0]) ||
+        !Number.isFinite(end[1]) ||
+        !Number.isFinite(end[2])
+      ) {
+        continue
+      }
+      const vStart: FramingVec3 = [start[0], start[1] - 0.12, start[2]]
+      const vEnd: FramingVec3 = [end[0], end[1] - 0.12, end[2]]
+      if (ptDist3(vStart, vEnd) < 0.35) continue
+      // Only emit sloped diagonal valley rafters (skip horizontal pitch-break creases already carried by purlin beams!)
+      if (Math.abs(vEnd[1] - vStart[1]) < 0.12) continue
+
+      const vMid: FramingVec3 = [
+        (vStart[0] + vEnd[0]) * 0.5,
+        (vStart[1] + vEnd[1]) * 0.5,
+        (vStart[2] + vEnd[2]) * 0.5,
+      ]
+      const vLen = ptDist3(vStart, vEnd)
+      const isDuplicate = existingValleys.some((ev) => {
+        const s = ev.start!
+        const e = ev.end!
+        const directMatch = ptDist3(s, vStart) <= 0.35 && ptDist3(e, vEnd) <= 0.35
+        const reverseMatch = ptDist3(s, vEnd) <= 0.35 && ptDist3(e, vStart) <= 0.35
+        const rawDirectMatch = ptDist3(s, start) <= 0.35 && ptDist3(e, end) <= 0.35
+        const rawReverseMatch = ptDist3(s, end) <= 0.35 && ptDist3(e, start) <= 0.35
+        const evLen = ptDist3(s, e)
+        const absCosDir =
+          vLen > 1e-6 && evLen > 1e-6
+            ? Math.abs(
+                ((vEnd[0] - vStart[0]) * (e[0] - s[0]) +
+                  (vEnd[1] - vStart[1]) * (e[1] - s[1]) +
+                  (vEnd[2] - vStart[2]) * (e[2] - s[2])) /
+                  (vLen * evLen),
+              )
+            : 1
+        const midMatch = absCosDir >= 0.85 && ptSegDist3(vMid, s, e) <= 0.55
+        return directMatch || reverseMatch || rawDirectMatch || rawReverseMatch || midMatch
+      })
+      if (isDuplicate) continue
+
+      const vMinX = Math.min(vStart[0], vEnd[0])
+      const vMaxX = Math.max(vStart[0], vEnd[0])
+      const vMinZ = Math.min(vStart[2], vEnd[2])
+      const vMaxZ = Math.max(vStart[2], vEnd[2])
+      const vVaults = findOverlappingVaults(vMinX, vMaxX, vMinZ, vMaxZ)
+      const vDepthM = 0.235
+      if (vVaults.some((v) => measureSegmentVaultIntrusion(vStart, vEnd, v, vDepthM).intrudes)) {
+        continue
+      }
+
+      const valleySrcId = val.facetIdA ?? val.facetIdB ?? (roofSegs[0]?.id ? String(roofSegs[0].id) : 'spatial_valley')
+      const vid = addSegMember({
+        role: 'valley-rafter',
+        system: 'standard-roof',
+        visualBucket: 'header-beam',
+        materialClass: 'syp-2x10',
+        nominalSize: '(2) 2x10',
+        start: vStart,
+        end: vEnd,
+        widthM: 0.076,
+        depthM: vDepthM,
+        sourceNodeId: valleySrcId,
+        codeRef: 'IRC R802.3',
+      })
+      if (vid) {
+        const addedMember = members[members.length - 1]
+        if (addedMember) existingValleys.push(addedMember)
+        for (const r of candidateRafters) {
+          if (
+            ptSegDist3(r.start!, vStart, vEnd) <= 0.28 ||
+            ptSegDist3(r.end!, vStart, vEnd) <= 0.28
+          ) {
+            addEdge('BEARS_ON', r.id, vid)
+          }
+        }
+      }
+    }
+  }
+
+  // =========================================================================
   // 5. SIMPSON HDU5 SHEAR-WALL HOLD-DOWNS AT PERIMETER CORNERS
   // =========================================================================
   const firstWallId = wallNodes[0]?.id ? String(wallNodes[0].id) : 'perimeter_shear'
-  for (const [hx, hz] of opts.holdDownCorners ?? []) {
+  let resolvedHoldDownCorners: readonly (readonly [number, number])[] = opts.holdDownCorners ?? []
+  if (
+    opts.holdDownCorners === undefined &&
+    opts.spatialGraph?.autoHoldDownCorners !== false &&
+    (opts.spatialGraph?.footprintLevels?.[0]?.polyXZ?.length ?? 0) >= 3
+  ) {
+    const rawPoly = opts.spatialGraph!.footprintLevels![0]!.polyXZ
+    const deduped: [number, number][] = []
+    for (const pt of rawPoly) {
+      const px0 = pt[0]
+      const pz0 = pt[1]
+      if (!Number.isFinite(px0) || !Number.isFinite(pz0)) continue
+      if (deduped.length > 0) {
+        const prev = deduped[deduped.length - 1]!
+        if (Math.hypot(px0 - prev[0], pz0 - prev[1]) < 0.8) continue
+      }
+      deduped.push([px0, pz0])
+    }
+    if (
+      deduped.length > 2 &&
+      Math.hypot(
+        deduped[0]![0] - deduped[deduped.length - 1]![0],
+        deduped[0]![1] - deduped[deduped.length - 1]![1],
+      ) < 0.8
+    ) {
+      deduped.pop()
+    }
+    const minTurnRad = (20 * Math.PI) / 180
+    const autoCorners: [number, number][] = []
+    const nPts = deduped.length
+    if (nPts >= 3) {
+      for (let i = 0; i < nPts && autoCorners.length < 16; i++) {
+        const prev = deduped[(i - 1 + nPts) % nPts]!
+        const curr = deduped[i]!
+        const next = deduped[(i + 1) % nPts]!
+        const v1x = curr[0] - prev[0]
+        const v1z = curr[1] - prev[1]
+        const v2x = next[0] - curr[0]
+        const v2z = next[1] - curr[1]
+        const l1 = Math.hypot(v1x, v1z)
+        const l2 = Math.hypot(v2x, v2z)
+        if (l1 < 1e-4 || l2 < 1e-4) continue
+        const cosTurn = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)))
+        const turnAngle = Math.acos(cosTurn)
+        if (turnAngle >= minTurnRad) {
+          autoCorners.push(curr)
+        }
+      }
+    }
+    resolvedHoldDownCorners = autoCorners
+  }
+  for (const [hx, hz] of resolvedHoldDownCorners) {
     addHardware({
       sku: 'HDU5',
       kind: 'hold-down',

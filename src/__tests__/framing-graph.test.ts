@@ -1081,4 +1081,214 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
       expect(j.start![1]).toBeCloseTo(3.188 + 0.08, 2)
     }
   })
+
+  test('Load-path continuity: jack-to-valley bearing, validated collar ties, gable rake plates, barge outlookers & framed duct openings', () => {
+    const scene = makeVaultedCrossGableScene(true)
+    // Add a duct piercing the center gable west wall to test wall-level framed duct opening (header + sill + cripples)
+    scene.duct_gable_pierce = {
+      id: 'duct_gable_pierce',
+      type: 'hvac:duct-run',
+      parentId: 'lvl_1',
+      shape: 'rectangular',
+      widthIn: 14,
+      heightIn: 10,
+      path: [
+        [-4.2, 3.6, -2.4],
+        [-2.8, 3.6, -2.4],
+      ],
+    }
+    const g = compileStructuralFramingGraph(scene)
+
+    // 1. Zero vault intrusions
+    expect(g.vaultAudits.every((a) => a.intrusionCount === 0)).toBe(true)
+
+    // 2. Host jack rafters terminate directly on cross-gable valley rafters (<= 0.12m centerline, 0 air gap)
+    const valleys = g.members.filter((m) => m.sourceNodeId === 'roof_cross_1212' && m.role === 'valley-rafter')
+    const jacks = g.members.filter((m) => m.sourceNodeId === 'roof_center_712' && m.role === 'jack-rafter')
+    expect(valleys.length).toBe(2)
+    expect(jacks.length).toBeGreaterThanOrEqual(8)
+    for (const j of jacks) {
+      const [x, y, z] = j.end!
+      const v = x < -0.737 ? valleys[0]! : valleys[1]!
+      const t = (x - v.start![0]) / (v.end![0] - v.start![0])
+      const vy = v.start![1] + t * (v.end![1] - v.start![1])
+      const vz = v.start![2] + t * (v.end![2] - v.start![2])
+      expect(Math.hypot(y - vy, z - vz)).toBeLessThanOrEqual(0.12)
+    }
+
+    // 3. Zero single-member LSSU28 / LUS210 hardware entries
+    for (const hw of g.hardware) {
+      if (hw.kind === 'sloped-hanger' || hw.kind === 'joist-hanger') {
+        expect(hw.attachedMemberIds.length).toBeGreaterThanOrEqual(2)
+      }
+    }
+
+    // 4. Cross-gable barge rafters are supported by cantilevered ridge + >= 4 outlookers
+    const crossRidge = g.members.find(
+      (m) => m.sourceNodeId === 'roof_cross_1212' && m.role === 'structural-ridge-beam',
+    )
+    const barges = g.members.filter((m) => m.sourceNodeId === 'roof_cross_1212' && m.role === 'barge-rafter')
+    const outlookers = g.members.filter(
+      (m) => m.sourceNodeId === 'roof_cross_1212' && m.role === 'lateral-strongback',
+    )
+    expect(crossRidge).toBeDefined()
+    expect(barges.length).toBe(2)
+    expect(Math.abs(crossRidge!.end![2] - barges[0]!.start![2])).toBeLessThanOrEqual(0.02)
+    expect(outlookers.length).toBeGreaterThanOrEqual(4)
+
+    // 5. Standard gable walls emit sloped rake top plates AND framed duct opening headers/sills
+    const centerRakePlates = g.members.filter(
+      (m) => m.sourceNodeId === 'roof_center_712' && m.role === 'wall-top-plate',
+    )
+    const ductHeaders = g.members.filter(
+      (m) => m.sourceNodeId === 'roof_center_712' && m.role === 'wall-header',
+    )
+    expect(centerRakePlates.length).toBeGreaterThanOrEqual(4)
+    expect(ductHeaders.length).toBeGreaterThanOrEqual(1)
+  })
+
+  test('Phase 3 /audit-fix regressions: cross-gable frontWallZ bound, peak duct sill retention, full-width duct zero floating headers, short opposing valleys & flat-roof rim proximity', () => {
+    // 1. Cross-gable interior rafter loop must NEVER emit rafters/collar-ties/LSSU outside frontWallZ
+    //    (choose frontFaceWorldZ so spanZ puts an OC step in [studWallDist + 0.08, spanZ + 0.05])
+    const crossScene = makeVaultedCrossGableScene(true)
+    const zPeakApprox = 0.52 + (6.473 - (3.188 + 0.02 + 5.893 / 2)) / (7 / 12)
+    const targetFrontWallZ = Number((zPeakApprox + 2.35).toFixed(3))
+    crossScene.roof_cross_1212.metadata.frontFaceWorldZ = targetFrontWallZ
+    const gCross = compileStructuralFramingGraph(crossScene)
+    const outsideCrossRafters = gCross.members.filter(
+      (m) =>
+        m.sourceNodeId === 'roof_cross_1212' &&
+        (m.role === 'cathedral-rafter' || m.role === 'common-rafter' || m.role === 'collar-tie') &&
+        m.start &&
+        m.start[2] > targetFrontWallZ + 0.005,
+    )
+    expect(outsideCrossRafters.length).toBe(0)
+
+    // 2. Attic duct piercing near sloped gable peak must STILL retain wall-sill + lower wall-cripples
+    const peakDuctScene: Record<string, any> = {
+      lvl_1: { id: 'lvl_1', type: 'level', elevation: 0 },
+      roof_root: { id: 'roof_root', type: 'roof', parentId: 'lvl_1' },
+      roof_peak: {
+        id: 'roof_peak',
+        type: 'roof-segment',
+        parentId: 'roof_root',
+        roofType: 'gable',
+        position: [0, 3.0, 0],
+        rotation: 0,
+        width: 6.0,
+        depth: 4.8,
+        pitch: 30.2564, // 7:12 -> peakY = 3.0 + 2.4 * 0.5833 = 4.40m
+        wallHeight: 0,
+        overhang: 0.4,
+      },
+      duct_near_peak: {
+        id: 'duct_near_peak',
+        type: 'hvac:duct-run',
+        parentId: 'lvl_1',
+        shape: 'rectangular',
+        widthIn: 20,
+        heightIn: 10,
+        path: [
+          [-3.4, 4.05, 0],
+          [-2.4, 4.05, 0],
+        ],
+      },
+      // 3. Horizontal duct spanning ALL joists from west to east must NOT emit unsupported floating headers
+      duct_full_width: {
+        id: 'duct_full_width',
+        type: 'hvac:duct-run',
+        parentId: 'lvl_1',
+        shape: 'rectangular',
+        widthIn: 12,
+        heightIn: 8,
+        path: [
+          [-3.5, 3.04, 1.0],
+          [3.5, 3.04, 1.0],
+        ],
+      },
+    }
+    const gPeak = compileStructuralFramingGraph(peakDuctScene)
+    const peakSills = gPeak.members.filter((m) => m.sourceNodeId === 'roof_peak' && m.role === 'wall-sill')
+    const peakLowerCripples = gPeak.members.filter(
+      (m) => m.sourceNodeId === 'roof_peak' && m.role === 'wall-cripple' && m.end && m.end[1] < 4.0,
+    )
+    expect(peakSills.length).toBeGreaterThanOrEqual(1)
+    expect(peakLowerCripples.length).toBeGreaterThanOrEqual(1)
+
+    const floatingHeaders = gPeak.members.filter(
+      (m) => m.sourceNodeId === 'roof_peak' && m.role === 'ceiling-joist' && m.visualBucket === 'header-beam',
+    )
+    expect(floatingHeaders.length).toBe(0)
+
+    // 4. Opposing short spatial-graph valleys (<= 1.10m) meeting at shared dormer apex must BOTH be emitted
+    const shortValleyScene: Record<string, any> = {
+      lvl_1: { id: 'lvl_1', type: 'level', elevation: 0 },
+      roof_root: { id: 'roof_root', type: 'roof', parentId: 'lvl_1' },
+      roof_flat: {
+        id: 'roof_flat',
+        type: 'roof-segment',
+        parentId: 'roof_root',
+        roofType: 'flat',
+        position: [0, 3.0, 0],
+        rotation: 0,
+        width: 4.0,
+        depth: 3.0,
+        pitch: 0,
+        wallHeight: 0,
+        overhang: 0.2,
+      },
+    }
+    const gValleys = compileStructuralFramingGraph(shortValleyScene, {
+      spatialGraph: {
+        valleySegments: [
+          { start: [0, 4.5, 0], end: [-0.6, 3.9, 0.6], facetIdA: 'dormer_w' },
+          { start: [0, 4.5, 0], end: [0.6, 3.9, 0.6], facetIdA: 'dormer_e' },
+        ],
+      },
+    })
+    const emittedValleys = gValleys.members.filter((m) => m.role === 'valley-rafter')
+    expect(emittedValleys.length).toBe(2)
+
+    // 5. Flat-roof ceiling joists clipped by a mid-span HVAC duct only wire BEARS_ON to the rim they physically touch
+    const flatSplitScene: Record<string, any> = {
+      lvl_1: { id: 'lvl_1', type: 'level', elevation: 0 },
+      roof_root: { id: 'roof_root', type: 'roof', parentId: 'lvl_1' },
+      roof_flat: {
+        id: 'roof_flat',
+        type: 'roof-segment',
+        parentId: 'roof_root',
+        roofType: 'flat',
+        position: [0, 3.0, 0],
+        rotation: 0,
+        width: 4.0,
+        depth: 3.0,
+        pitch: 0,
+        wallHeight: 0,
+        overhang: 0.2,
+      },
+      duct_mid_flat: {
+        id: 'duct_mid_flat',
+        type: 'hvac:duct-run',
+        parentId: 'lvl_1',
+        shape: 'rectangular',
+        widthIn: 16,
+        heightIn: 12,
+        path: [
+          [-2.5, 2.86, 0],
+          [2.5, 2.86, 0],
+        ],
+      },
+    }
+    const gFlat = compileStructuralFramingGraph(flatSplitScene)
+    const flatJoists = gFlat.members.filter((m) => m.sourceNodeId === 'roof_flat' && m.role === 'ceiling-joist')
+    const memberById = new Map(gFlat.members.map((m) => [m.id, m]))
+    expect(flatJoists.length).toBeGreaterThanOrEqual(8)
+    for (const j of flatJoists) {
+      const bearingEdges = gFlat.edges.filter((e) => e.type === 'BEARS_ON' && e.from === j.id)
+      // Each half-joist clipped by the mid-span duct touches ONLY 1 perimeter rim (not both north & south!)
+      expect(bearingEdges.length).toBe(1)
+      const rim = memberById.get(bearingEdges[0]!.to)
+      expect(rim?.role).toBe('rim-joist')
+    }
+  })
 })
