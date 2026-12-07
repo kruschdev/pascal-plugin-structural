@@ -37,6 +37,8 @@ import {
   DEFAULT_DESIGN_PARAMS,
   FEET_TO_METERS,
   type FloorSystemKind,
+  type FoundationConfig,
+  type FoundationSystemKind,
   INCHES_TO_METERS,
   METERS_TO_FEET,
   type RoofSystemKind,
@@ -64,6 +66,8 @@ export type AutopopulateStructuralOptions = {
   studSize?: StudSize
   studSpacingIn?: StudSpacingIn
   floorSystem?: FloorSystemKind
+  foundationSystem?: FoundationSystemKind
+  foundationConfig?: FoundationConfig
   roofSystem?: RoofSystemKind
   preferredBeamFamily?: BeamMaterialFamily
   preferredColumnType?: ColumnType
@@ -346,6 +350,8 @@ export function autopopulateStructuralScene(
     studSize: options.studSize ?? '2x6',
     studSpacingIn,
     floorSystem,
+    foundationSystem: options.foundationSystem ?? 'auto',
+    ...(options.foundationConfig ? { foundationConfig: options.foundationConfig } : {}),
     joistDepthIn: floorSizing.depthIn,
     roofSystem,
     designParams: design,

@@ -35,6 +35,34 @@ export const LumberSpeciesEnum = z.enum(['df-l-2', 'spf-2', 'syp-2', 'hem-fir-2'
 export const StudSizeEnum = z.enum(['2x4', '2x6'])
 export const StudSpacingInEnum = z.union([z.literal(12), z.literal(16), z.literal(24)])
 export const FloorSystemEnum = z.enum(['dimensional', 'tji-ijoist', 'open-web-truss', 'slab-on-grade'])
+export const FoundationSystemEnum = z.enum([
+  'auto',
+  'monolithic-slab',
+  'stem-wall-crawlspace',
+  'basement',
+  'pier-and-beam',
+  'deep-caisson',
+])
+export const FoundationWallMaterialEnum = z.enum(['poured-concrete', 'cmu'])
+export const FoundationConfigSchema = z
+  .object({
+    stemWallHeightIn: z.number().min(0).max(168).optional(),
+    stemWallThicknessIn: z.number().min(0).max(24).optional(),
+    footingWidthIn: z.number().min(8).max(96).optional(),
+    footingThicknessIn: z.number().min(4).max(36).optional(),
+    slabThicknessIn: z.number().min(0).max(18).optional(),
+    thickenedEdgeDepthIn: z.number().min(0).max(72).optional(),
+    thickenedEdgeWidthIn: z.number().min(0).max(48).optional(),
+    unbalancedBackfillFt: z.number().min(0).max(12).optional(),
+    wallMaterial: FoundationWallMaterialEnum.optional(),
+    concretePsi: z.number().min(2000).max(8000).optional(),
+    slabEdgeInsulationR: z.number().min(0).max(30).optional(),
+    hasVaporRetarder: z.boolean().optional(),
+    crawlspaceConditioned: z.boolean().optional(),
+    frostProtectedShallow: z.boolean().optional(),
+    crawlspaceClearanceIn: z.number().min(0).max(96).optional(),
+  })
+  .optional()
 export const RoofSystemEnum = z.enum([
   'stick-rafter',
   'fink-truss',
@@ -102,6 +130,8 @@ export const StructuralAssemblyNode = BaseNode.extend({
   studSize: StudSizeEnum.default('2x6'),
   studSpacingIn: StudSpacingInEnum.default(16),
   floorSystem: FloorSystemEnum.default('tji-ijoist'),
+  foundationSystem: FoundationSystemEnum.default('auto'),
+  foundationConfig: FoundationConfigSchema,
   joistDepthIn: z.number().min(3.5).max(24).default(11.875),
   roofSystem: RoofSystemEnum.default('stick-rafter'),
   designParams: DesignParamsSchema.default(DEFAULT_DESIGN_PARAMS),
@@ -187,6 +217,7 @@ export const structuralAssemblyRenderDefinition: NodeDefinition<typeof Structura
     studSize: '2x6',
     studSpacingIn: 16,
     floorSystem: 'tji-ijoist',
+    foundationSystem: 'auto',
     joistDepthIn: 11.875,
     roofSystem: 'stick-rafter',
     designParams: { ...DEFAULT_DESIGN_PARAMS },
@@ -213,6 +244,8 @@ export const structuralAssemblyRenderDefinition: NodeDefinition<typeof Structura
       n.studSize,
       n.studSpacingIn,
       n.floorSystem,
+      n.foundationSystem,
+      n.foundationConfig,
       n.joistDepthIn,
       n.roofSystem,
       n.footprintBounds,

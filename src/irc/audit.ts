@@ -14,6 +14,7 @@ import {
   resolveMepRunExtents as kernelResolveMepRunExtents,
   segmentIntersectsOrientedPrismY,
 } from '@kruschdev/pascal-mep-kernel'
+import { auditResidentialFoundation } from './foundation'
 import { deriveRequiredFirestops, isApprovedFirestopMaterial } from './fireblocking'
 import { resolvesToValidLowerColumn, traceStructuralLoadPaths } from './load-path'
 import {
@@ -42,6 +43,7 @@ import {
   findLevelCommercialRtus,
   getConnectorBySku,
   isHighestWalledLevelInBuilding,
+  isLowestWalledLevelInBuilding,
   resolveNodeLevelId,
   sameLevelOrUnscoped,
   sortAssembliesByLevel,
@@ -60,6 +62,7 @@ export type StructuralAuditFinding = {
     | 'load-path'
     | 'bracing-shear'
     | 'mep-clash'
+    | 'foundation'
   codeRef: string
   nodeId?: string
   message: string
@@ -645,6 +648,32 @@ export function auditStructuralScene(
         codeRef: bwl.codeRef,
         message: `Braced Wall Line ${bwl.id} (${bwl.axis}-axis): ${bwl.note}`,
         remediation: `Upgrade wall line ${bwl.id} to ${bwl.bracingMethod} (${bwl.edgeNailSpacingIn}" OC edge nailing, ${bwl.requiredHoldDownSku ?? 'HDU5-SDS2.5'} hold-downs).`,
+      })
+    }
+  }
+
+  // 5b. Residential Foundation Audit (IRC R403 / R404 / R408 / R506) when explicitly configured on a ground/lowest-walled assembly
+  for (const asm of assemblies) {
+    const hasExplicitFoundation =
+      (typeof asm.foundationSystem === 'string' && asm.foundationSystem !== 'auto') ||
+      (asm.foundationConfig !== undefined && asm.foundationConfig !== null && typeof asm.foundationConfig === 'object')
+    const vis = asm.visibleSystems as Record<string, boolean> | undefined
+    if (!hasExplicitFoundation || vis?.foundation === false) continue
+    const asmLvlId = resolveNodeLevelId(nodes, asm)
+    if (asmLvlId && !isLowestWalledLevelInBuilding(nodes, asmLvlId)) continue
+    const fdnFindings = auditResidentialFoundation(nodes, {
+      levelId: asmLvlId,
+      assembly: asm,
+      design: designOverride,
+    })
+    for (const ff of fdnFindings) {
+      push({
+        severity: ff.severity,
+        category: 'foundation',
+        codeRef: ff.codeRef,
+        nodeId: ff.nodeId ?? asm.id,
+        message: ff.message,
+        remediation: ff.remediation,
       })
     }
   }

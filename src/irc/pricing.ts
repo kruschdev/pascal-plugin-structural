@@ -13,6 +13,11 @@ import {
   type CallerInjectedPart,
 } from '@kruschdev/pascal-mep-kernel/bom'
 import type { DeepFoundationBomSummary } from './deep-foundation'
+import {
+  type ResidentialFoundationBomSummary,
+  computeResidentialFoundationBom,
+  sizeResidentialFoundation,
+} from './foundation'
 import { resolveWallHeightM } from './openings'
 import { resolveBeamCatalogEntry, resolveColumnCatalogEntry } from './sizing'
 import {
@@ -27,6 +32,7 @@ import {
   type SceneNodeLike,
   type Vec2,
   getConnectorBySku,
+  isLowestWalledLevelInBuilding,
   resolveNodeLevelId,
 } from './tables'
 
@@ -493,6 +499,7 @@ function resolveStructuralScopeAndCsi(item: StructuralBomLineItem): {
 export function toStructuralPascalBom(
   bom: StructuralBomSummary,
   deepFoundation?: DeepFoundationBomSummary,
+  residentialFoundation?: ResidentialFoundationBomSummary,
 ): PascalBomFragment {
   const lines: PascalBomLine[] = bom.items.map((item) => {
     const meta = resolveStructuralScopeAndCsi(item)
@@ -588,6 +595,184 @@ export function toStructuralPascalBom(
     }
   }
 
+  if (residentialFoundation && residentialFoundation.totalFoundationUsd > 0) {
+    const stdConcreteCy = round2(
+      residentialFoundation.stripFootingConcreteCuYd + residentialFoundation.stemOrBasementWallConcreteCuYd,
+    )
+    if (stdConcreteCy > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Standard Foundations Concrete',
+          costScope: 'assembly',
+          csiMasterFormat: '03 30 00',
+          uniFormat: 'A1010',
+          sku: 'STR-FDN-STD-CONCRETE',
+          name: `Continuous Strip Footings & Stem/Basement Walls Concrete (${residentialFoundation.system})`,
+          codeRef: 'IRC R403.1 / R404.1',
+          quantity: stdConcreteCy,
+          unit: 'cy',
+          unitMaterialUsd: 185,
+          extendedMaterialUsd: round2(stdConcreteCy * 185),
+        }),
+      )
+    }
+    if (residentialFoundation.footingAndWallRebarLbs > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Standard Foundations Rebar',
+          costScope: 'assembly',
+          csiMasterFormat: '03 21 00',
+          uniFormat: 'A1010',
+          sku: 'STR-FDN-STD-REBAR',
+          name: 'Foundation Footing & Stem/Basement Wall Rebar (ASTM A615/A706)',
+          codeRef: 'IRC R403.1 / R404.1.2',
+          quantity: residentialFoundation.footingAndWallRebarLbs,
+          unit: 'lb',
+          unitMaterialUsd: 1.45,
+          extendedMaterialUsd: round2(residentialFoundation.footingAndWallRebarLbs * 1.45),
+        }),
+      )
+    }
+    if (residentialFoundation.waterproofingAndDrainLf > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Foundation Waterproofing & Drainage',
+          costScope: 'assembly',
+          csiMasterFormat: '07 11 00',
+          uniFormat: 'A1010',
+          sku: 'STR-FDN-WP-DRAIN',
+          name: 'Basement Wall Dampproofing/Waterproofing & Perimeter Footing Drain Tile',
+          codeRef: 'IRC R405.1 / R406',
+          quantity: residentialFoundation.waterproofingAndDrainLf,
+          unit: 'lf',
+          unitMaterialUsd: 24,
+          extendedMaterialUsd: round2(residentialFoundation.waterproofingAndDrainLf * 24),
+        }),
+      )
+    }
+    if (residentialFoundation.system === 'pier-and-beam' && residentialFoundation.pierCount > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Pier-and-Beam Concrete Piers & Pads',
+          costScope: 'assembly',
+          csiMasterFormat: '03 30 00',
+          uniFormat: 'A1010',
+          sku: 'STR-FDN-PIER-FOOTING',
+          name: 'Concrete Pier & Spread Pad Footing Assembly (Sonotube + Anchor Hardware)',
+          codeRef: 'IRC R403.1 / R404.1.9',
+          quantity: residentialFoundation.pierCount,
+          unit: 'ea',
+          unitMaterialUsd: 240,
+          extendedMaterialUsd: round2(residentialFoundation.pierCount * 240),
+        }),
+      )
+    }
+    if (residentialFoundation.slabConcreteCuYd > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Slab on Grade Concrete',
+          costScope: 'assembly',
+          csiMasterFormat: '03 30 00',
+          uniFormat: 'A1030',
+          sku: 'STR-FDN-SLAB-CONCRETE',
+          name: `Concrete Floor Slab & Thickened Edge (${residentialFoundation.system})`,
+          codeRef: 'IRC R506.1',
+          quantity: residentialFoundation.slabConcreteCuYd,
+          unit: 'cy',
+          unitMaterialUsd: 185,
+          extendedMaterialUsd: round2(residentialFoundation.slabConcreteCuYd * 185),
+        }),
+      )
+    }
+    if (residentialFoundation.slabReinforcementLbs > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Slab on Grade Reinforcement',
+          costScope: 'assembly',
+          csiMasterFormat: '03 21 00',
+          uniFormat: 'A1030',
+          sku: 'STR-FDN-SLAB-REBAR',
+          name: 'Slab-on-Grade Welded Wire Mesh / #4 Thickened-Edge Rebar',
+          codeRef: 'IRC R506 / R403.1.1',
+          quantity: residentialFoundation.slabReinforcementLbs,
+          unit: 'lb',
+          unitMaterialUsd: 1.45,
+          extendedMaterialUsd: round2(residentialFoundation.slabReinforcementLbs * 1.45),
+        }),
+      )
+    }
+    if (residentialFoundation.capillaryGravelCuYd > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Slab Capillary Aggregate Base',
+          costScope: 'assembly',
+          csiMasterFormat: '31 23 23',
+          uniFormat: 'A1030',
+          sku: 'STR-FDN-GRAVEL-BASE',
+          name: '4" Washed Crushed-Stone Capillary Break Base',
+          codeRef: 'IRC R506.2.2',
+          quantity: residentialFoundation.capillaryGravelCuYd,
+          unit: 'cy',
+          unitMaterialUsd: 52,
+          extendedMaterialUsd: round2(residentialFoundation.capillaryGravelCuYd * 52),
+        }),
+      )
+    }
+    if (residentialFoundation.vaporRetarderSqFt > 0) {
+      const isCrawl = residentialFoundation.system === 'stem-wall-crawlspace'
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: isCrawl ? 'Crawlspace Vapor Retarder' : 'Sub-Slab Vapor Retarder',
+          costScope: 'assembly',
+          csiMasterFormat: '07 26 00',
+          uniFormat: isCrawl ? 'A1010' : 'A1030',
+          sku: 'STR-FDN-VAPOR-10MIL',
+          name: '10-mil Class I Polyethylene Vapor Retarder (ASTM E1745)',
+          codeRef: isCrawl ? 'IRC R408.2' : 'IRC R506.2.3',
+          quantity: residentialFoundation.vaporRetarderSqFt,
+          unit: 'sqft',
+          unitMaterialUsd: 0.35,
+          extendedMaterialUsd: round2(residentialFoundation.vaporRetarderSqFt * 0.35),
+        }),
+      )
+    }
+    if (residentialFoundation.perimeterRigidXpsSqFt > 0) {
+      lines.push(
+        createBomLine({
+          sourcePlugin: 'pascal-plugin-structural',
+          trade: 'structural',
+          category: 'Slab-Edge Rigid Insulation',
+          costScope: 'assembly',
+          csiMasterFormat: '07 21 13',
+          uniFormat: 'A1030',
+          sku: 'STR-FDN-XPS-R10',
+          name: '2" R-10 Extruded Polystyrene (XPS) Perimeter Slab-Edge Insulation',
+          codeRef: 'IECC R402.2.10',
+          quantity: residentialFoundation.perimeterRigidXpsSqFt,
+          unit: 'sqft',
+          unitMaterialUsd: 1.85,
+          extendedMaterialUsd: round2(residentialFoundation.perimeterRigidXpsSqFt * 1.85),
+        }),
+      )
+    }
+  }
+
   return {
     plugin: 'pascal-plugin-structural',
     pluginVersion: '0.3.0',
@@ -598,6 +783,9 @@ export function toStructuralPascalBom(
 
 export interface PascalBomBuildOptions {
   readonly injectedParts?: readonly CallerInjectedPart[]
+  /** Explicitly include standard residential foundation BOM lines (A1010/A1030) even if assembly uses `foundationSystem: 'auto'`. */
+  readonly includeResidentialFoundation?: boolean
+  readonly residentialFoundation?: ResidentialFoundationBomSummary
 }
 
 export function buildStructuralPascalBom(
@@ -605,7 +793,62 @@ export function buildStructuralPascalBom(
   deepFoundation?: DeepFoundationBomSummary,
   bomOptions: PascalBomBuildOptions = {},
 ): PascalBomFragment {
-  const fragment = toStructuralPascalBom(generateStructuralBom(nodes), deepFoundation)
+  let resFdn = bomOptions.residentialFoundation
+  if (!resFdn && !deepFoundation) {
+    const explicitFdnAsms = Object.values(nodes).filter((n) => {
+      if (n.type !== 'structural:assembly' || n.visible === false) return false
+      if (n.foundationSystem === 'deep-caisson') return false
+      const hasExplicit =
+        (typeof n.foundationSystem === 'string' && n.foundationSystem !== 'auto') ||
+        (n.foundationConfig !== undefined && n.foundationConfig !== null && typeof n.foundationConfig === 'object')
+      if (!hasExplicit) return false
+      const lvlId = resolveNodeLevelId(nodes, n)
+      return !lvlId || isLowestWalledLevelInBuilding(nodes, lvlId)
+    })
+    if (explicitFdnAsms.length > 0) {
+      let combined: ResidentialFoundationBomSummary | undefined
+      for (const asm of explicitFdnAsms) {
+        const targetLvlId = resolveNodeLevelId(nodes, asm)
+        const fdnDesign = sizeResidentialFoundation(nodes, {
+          ...(targetLvlId !== undefined ? { levelId: targetLvlId } : {}),
+          assembly: asm,
+        })
+        if (fdnDesign.walls.length === 0 || fdnDesign.system === 'deep-caisson') continue
+        const part = computeResidentialFoundationBom(fdnDesign)
+        if (!combined) {
+          combined = part
+        } else {
+          combined = {
+            system: combined.system,
+            stripFootingConcreteCuYd: round2(combined.stripFootingConcreteCuYd + part.stripFootingConcreteCuYd),
+            stemOrBasementWallConcreteCuYd: round2(
+              combined.stemOrBasementWallConcreteCuYd + part.stemOrBasementWallConcreteCuYd,
+            ),
+            slabConcreteCuYd: round2(combined.slabConcreteCuYd + part.slabConcreteCuYd),
+            totalConcreteCuYd: round2(combined.totalConcreteCuYd + part.totalConcreteCuYd),
+            footingAndWallRebarLbs: round2(combined.footingAndWallRebarLbs + part.footingAndWallRebarLbs),
+            slabReinforcementLbs: round2(combined.slabReinforcementLbs + part.slabReinforcementLbs),
+            totalRebarLbs: round2(combined.totalRebarLbs + part.totalRebarLbs),
+            capillaryGravelCuYd: round2(combined.capillaryGravelCuYd + part.capillaryGravelCuYd),
+            vaporRetarderSqFt: round2(combined.vaporRetarderSqFt + part.vaporRetarderSqFt),
+            perimeterRigidXpsSqFt: round2(combined.perimeterRigidXpsSqFt + part.perimeterRigidXpsSqFt),
+            waterproofingAndDrainLf: round2(combined.waterproofingAndDrainLf + part.waterproofingAndDrainLf),
+            pierCount: combined.pierCount + part.pierCount,
+            standardFoundationUsd: round2(combined.standardFoundationUsd + part.standardFoundationUsd),
+            slabOnGradeUsd: round2(combined.slabOnGradeUsd + part.slabOnGradeUsd),
+            totalFoundationUsd: round2(combined.totalFoundationUsd + part.totalFoundationUsd),
+          }
+        }
+      }
+      resFdn = combined
+    } else if (bomOptions.includeResidentialFoundation === true) {
+      const fdnDesign = sizeResidentialFoundation(nodes)
+      if (fdnDesign.walls.length > 0 && fdnDesign.system !== 'deep-caisson') {
+        resFdn = computeResidentialFoundationBom(fdnDesign)
+      }
+    }
+  }
+  const fragment = toStructuralPascalBom(generateStructuralBom(nodes), deepFoundation, resFdn)
   return Array.isArray(bomOptions.injectedParts) && bomOptions.injectedParts.length > 0
     ? applyCallerInjectedPartsToFragment(fragment, bomOptions.injectedParts)
     : fragment

@@ -47,6 +47,10 @@ import {
   Vector3,
 } from 'three'
 import {
+  type ResidentialFoundationDesign,
+  sizeResidentialFoundation,
+} from '../irc/foundation'
+import {
   clusterLevelFootprints,
   computeLevelBounds,
   extractWallOpenings,
@@ -971,6 +975,12 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
   const hasFramedFloor = showFloor && floorSystem !== 'slab-on-grade'
   const fdnTopOffset = hasFramedFloor ? jDepthM + 0.02 : 0.02
   const emitFoundation = showFoundation && isLowestWalledLevelInBuilding(nodes, levelId)
+  const foundationDesign: ResidentialFoundationDesign | null = emitFoundation
+    ? sizeResidentialFoundation(nodes, { levelId, assembly })
+    : null
+  const footingWallIds = new Set<string>(
+    foundationDesign ? foundationDesign.walls.filter((w) => w.getsFooting).map((w) => w.wallId) : [],
+  )
   for (const wall of walls) {
     const rawOv = wallOverrides[wall.id]
     const ov = typeof rawOv === 'string' ? { construction: rawOv } : rawOv
@@ -1006,14 +1016,34 @@ export function buildBuildingSkeletonGroup(opts: BuildingSkeletonOptions): Group
         : defaultSpacingIn
     const spacingM = spacingIn * INCHES_TO_METERS
 
-    // Foundation stem wall + continuous strip footing seated cleanly BELOW floor framing
-    // (only beneath the lowest walled story so upper floors never emit mid-air concrete footings)
-    if (emitFoundation) {
-      const stemTopY = baseY - fdnTopOffset
-      const stemH = 0.28
-      const ftgH = 0.20
-      pushWallBox('concrete', sx, sz, ux, uz, nx, nz, rotY, wallLenM / 2, stemTopY - stemH / 2, wallLenM + 0.16, stemH, 0.20)
-      pushWallBox('concrete', sx, sz, ux, uz, nx, nz, rotY, wallLenM / 2, stemTopY - stemH - ftgH / 2, wallLenM + 0.40, ftgH, 0.44)
+    // Foundation concrete geometry driven by `sizeResidentialFoundation` (only beneath exterior/bearing walls on lowest story)
+    if (emitFoundation && foundationDesign && footingWallIds.has(wall.id)) {
+      if (foundationDesign.system === 'monolithic-slab') {
+        // Thickened-edge monolithic slab haunch seated cleanly beneath baseY (no fake stem wall)
+        const edgeH = Math.max(0.25, foundationDesign.thickenedEdgeDepthIn * INCHES_TO_METERS)
+        const edgeW = Math.max(0.30, foundationDesign.thickenedEdgeWidthIn * INCHES_TO_METERS)
+        pushWallBox('concrete', sx, sz, ux, uz, nx, nz, rotY, wallLenM / 2, baseY - edgeH / 2, wallLenM + edgeW * 0.5, edgeH, edgeW)
+      } else if (foundationDesign.system === 'stem-wall-crawlspace' || foundationDesign.system === 'basement') {
+        const stemTopY = baseY - fdnTopOffset
+        const stemH = Math.max(0.28, Math.min(3.2, foundationDesign.stemWallHeightIn * INCHES_TO_METERS))
+        const stemW = Math.max(0.19, foundationDesign.stemWallThicknessIn * INCHES_TO_METERS)
+        const ftgH = Math.max(0.15, foundationDesign.footingThicknessIn * INCHES_TO_METERS)
+        const ftgW = Math.max(stemW + 0.16, foundationDesign.footingWidthIn * INCHES_TO_METERS)
+        pushWallBox('concrete', sx, sz, ux, uz, nx, nz, rotY, wallLenM / 2, stemTopY - stemH / 2, wallLenM + stemW * 0.8, stemH, stemW)
+        pushWallBox('concrete', sx, sz, ux, uz, nx, nz, rotY, wallLenM / 2, stemTopY - stemH - ftgH / 2, wallLenM + ftgW * 0.8, ftgH, ftgW)
+      } else if (foundationDesign.system === 'pier-and-beam') {
+        const pierTopY = baseY - fdnTopOffset
+        const pierH = 0.61
+        const padH = 0.25
+        const spacingM = 2.4384
+        const pierCount = Math.max(2, Math.floor(wallLenM / spacingM) + 1)
+        for (let pi = 0; pi < pierCount; pi++) {
+          const u = pierCount === 1 ? wallLenM / 2 : (pi / (pierCount - 1)) * wallLenM
+          pushWallBox('concrete', sx, sz, ux, uz, nx, nz, rotY, u, pierTopY - pierH / 2, 0.30, pierH, 0.30)
+          pushWallBox('concrete', sx, sz, ux, uz, nx, nz, rotY, u, pierTopY - pierH - padH / 2, 0.61, padH, 0.61)
+        }
+      }
+      // `deep-caisson` intentionally omits strip footing proxy (rendered by `buildDeepFoundationCad`)
     }
 
     if (!showWalls) continue

@@ -59,6 +59,49 @@ export type LumberSpecies = 'df-l-2' | 'spf-2' | 'syp-2' | 'hem-fir-2'
 export type StudSize = '2x4' | '2x6'
 export type StudSpacingIn = 12 | 16 | 24
 export type FloorSystemKind = 'dimensional' | 'tji-ijoist' | 'open-web-truss' | 'slab-on-grade'
+export type FoundationSystemKind =
+  | 'auto'
+  | 'monolithic-slab'
+  | 'stem-wall-crawlspace'
+  | 'basement'
+  | 'pier-and-beam'
+  | 'deep-caisson'
+export type ResolvedFoundationSystemKind = Exclude<FoundationSystemKind, 'auto'>
+export type FoundationWallMaterial = 'poured-concrete' | 'cmu'
+
+export type FoundationConfig = {
+  /** Stem or basement wall height above top of footing in inches (defaults: 24" crawlspace, 96" basement, 0" slab). */
+  stemWallHeightIn?: number
+  /** Stem or basement wall thickness in inches (defaults: 8" crawlspace, 8"–10" basement). */
+  stemWallThicknessIn?: number
+  /** Continuous strip footing width in inches (auto-sized from IRC Table R403.1 when omitted). */
+  footingWidthIn?: number
+  /** Continuous strip footing thickness in inches (auto-sized from IRC R403.1 when omitted). */
+  footingThicknessIn?: number
+  /** Concrete floor slab thickness in inches (IRC R506.1 min 3.5", default 4"). */
+  slabThicknessIn?: number
+  /** Monolithic slab thickened-edge total depth in inches (default max(12, frostDepthIn) unless FPSF). */
+  thickenedEdgeDepthIn?: number
+  /** Monolithic slab thickened-edge bottom width in inches (default 12"). */
+  thickenedEdgeWidthIn?: number
+  /** Unbalanced earth backfill height in feet against basement/stem wall (IRC R404.1, default 0 crawlspace / 7 basement). */
+  unbalancedBackfillFt?: number
+  /** Foundation wall material (poured concrete vs CMU masonry, default 'poured-concrete'). */
+  wallMaterial?: FoundationWallMaterial
+  /** Specified concrete compressive strength in psi (IRC R402.2 min 2500 / 3000 severe weathering, default 3000). */
+  concretePsi?: number
+  /** Continuous perimeter rigid foam slab-edge insulation R-value (IECC / IRC R506, default 10 for slabs). */
+  slabEdgeInsulationR?: number
+  /** Whether a 6-mil/10-mil Class I polyethylene vapor retarder is installed (IRC R408.2 / R506.2.3, default true). */
+  hasVaporRetarder?: boolean
+  /** Whether the crawlspace is conditioned/unvented per IRC R408.3 (default false). */
+  crawlspaceConditioned?: boolean
+  /** Frost-Protected Shallow Foundation (FPSF, IRC R403.3 / ASCE 32) allowing reduced embedment with wing insulation. */
+  frostProtectedShallow?: boolean
+  /** Crawlspace clear height from earth/vapor barrier to bottom of floor joists in inches (IRC R408.4 min 18"). */
+  crawlspaceClearanceIn?: number
+}
+
 export type RoofSystemKind =
   | 'stick-rafter'
   | 'fink-truss'

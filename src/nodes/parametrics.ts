@@ -8,6 +8,7 @@ import { CONNECTOR_CATALOG, FIRESTOP_RULES, getConnectorBySku } from '../irc/tab
 import {
   AssemblyKindEnum,
   FloorSystemEnum,
+  FoundationSystemEnum,
   LumberSpeciesEnum,
   RoofSystemEnum,
   type StructuralAssemblyNode,
@@ -28,6 +29,7 @@ export const structuralAssemblyParametrics: ParametricDescriptor<StructuralAssem
         { key: 'studSize', kind: 'enum', options: [...StudSizeEnum.options], display: 'segmented' },
         { key: 'studSpacingIn', kind: 'number', label: 'Stud Spacing (OC)', unit: 'in', min: 12, max: 24, step: 4 },
         { key: 'floorSystem', kind: 'enum', options: [...FloorSystemEnum.options] },
+        { key: 'foundationSystem', kind: 'enum', label: 'Foundation System', options: [...FoundationSystemEnum.options] },
         { key: 'roofSystem', kind: 'enum', options: [...RoofSystemEnum.options] },
       ],
     },
