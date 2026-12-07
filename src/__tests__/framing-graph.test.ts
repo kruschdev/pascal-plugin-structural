@@ -918,8 +918,8 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
     )
     expect(crossRafters.length).toBeGreaterThanOrEqual(20)
     for (const r of crossRafters) {
-      expect(r.start && r.end).toBeTruthy()
-      const maxTopY = Math.max(r.start![1], r.end![1]) + (r.depthM / 2) * Math.SQRT2
+      expect(r.start && r.end && r.depthM !== undefined).toBeTruthy()
+      const maxTopY = Math.max(r.start![1], r.end![1]) + (r.depthM! / 2) * Math.SQRT2
       expect(maxTopY).toBeLessThanOrEqual(roofOuterTopAtRidge + 0.005)
     }
 
@@ -931,8 +931,9 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
     )
     expect(frontStuds.length).toBeGreaterThanOrEqual(8)
     for (const st of frontStuds) {
+      expect(st.start && st.depthM !== undefined).toBeTruthy()
       const z = st.start![2]
-      expect(z + st.depthM / 2).toBeLessThanOrEqual(frontWallZ)
+      expect(z + st.depthM! / 2).toBeLessThanOrEqual(frontWallZ)
     }
 
     // 2. ALL thin-heel shed members (purlins, ceiling joists, rafters, sub-fascia) stay strictly below the sloped roof plane
@@ -940,9 +941,10 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
     expect(shedMembers.length).toBeGreaterThanOrEqual(20)
     const shedHyp = Math.hypot(1, 0.25)
     for (const m of shedMembers) {
+      expect(m.depthM).toBeDefined()
       for (const pt of [m.start!, m.end!]) {
         const yRoofAtZ = 2.743 + 0.051 + (-4.0 - pt[2]) * 0.25 // zLowWall = -4.0, zHigh = -8.0
-        const halfVert = m.role === 'common-rafter' ? (m.depthM / 2) * shedHyp : m.depthM / 2
+        const halfVert = m.role === 'common-rafter' ? (m.depthM! / 2) * shedHyp : m.depthM! / 2
         expect(pt[1] + halfVert).toBeLessThanOrEqual(yRoofAtZ + 0.005)
       }
     }
@@ -952,13 +954,14 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
       (m) => m.sourceNodeId === 'roof_center_712' && (m.role === 'structural-ridge-beam' || m.role === 'ridge-board'),
     )
     expect(stdRidge).toBeDefined()
+    expect(stdRidge!.depthM).toBeDefined()
     const centerPeakY = 3.188 + 0.02 + (6.121 - 0.52) * (7 / 12)
-    expect(stdRidge!.start![1] + stdRidge!.depthM / 2).toBeLessThanOrEqual(centerPeakY)
+    expect(stdRidge!.start![1] + stdRidge!.depthM! / 2).toBeLessThanOrEqual(centerPeakY)
 
     // 4. Concave L-shaped rim joists are mitered strictly inside [0..10] x [0..10] without overshooting or gapping
     const rims = g.members.filter((m) => m.sourceNodeId === 'slab_l_crawl' && m.role === 'rim-joist')
     expect(rims.length).toBe(6)
-    const concaveEdge = rims.find((r) => Math.abs(r.center[0] - 6) < 0.2 && r.center[2] > 6)
+    const concaveEdge = rims.find((r) => r.center && Math.abs(r.center[0] - 6) < 0.2 && r.center[2] > 6)
     expect(concaveEdge).toBeDefined()
     // Concave corner at (6, 6) shifts inward to (5.935, 5.935) -> edge length from (5.935, 5.935) to (5.935, 9.935) = 4.000m (zero gap!)
     expect(concaveEdge!.lengthM).toBeCloseTo(4.0, 2)
@@ -966,6 +969,7 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
     // 5. Thin screen-porch wall framing maintains >= 1cm clearance on each face
     const thinPlates = g.members.filter((m) => m.sourceNodeId === 'wall_thin_screen' && m.role === 'wall-top-plate')
     expect(thinPlates.length).toBe(1)
-    expect(thinPlates[0]!.size[2]).toBeLessThanOrEqual(0.071)
+    expect(thinPlates[0]!.size).toBeDefined()
+    expect(thinPlates[0]!.size![2]).toBeLessThanOrEqual(0.071)
   })
 })
