@@ -865,4 +865,107 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
       expect(roofJoistXs.has(Number(hdr.end![0].toFixed(3)))).toBe(true)
     }
   })
+
+  test('Exterior Envelope Containment (/audit-fix): cross-gable rafters/studs/valleys, thin-heel shed purlins, gable ridges & concave L-rim-joists stay strictly inside the shell', () => {
+    const scene = makeVaultedCrossGableScene(true)
+    // Add a thin-heel 3:12 shed roof (2" heel) + concave L-shaped crawlspace slab + thin screen-porch wall
+    scene.roof_thin_shed = {
+      id: 'roof_thin_shed',
+      type: 'roof-segment',
+      parentId: 'roof_root',
+      roofType: 'shed',
+      position: [-6.0, 2.743, -6.0],
+      rotation: 0,
+      width: 5.0,
+      depth: 4.0,
+      pitch: 14.0362, // 3:12 (slope = 0.25)
+      overhang: 0.305,
+      wallHeight: 0.051, // 2" heel
+      metadata: { openSides: false },
+    }
+    scene.slab_l_crawl = {
+      id: 'slab_l_crawl',
+      type: 'slab',
+      parentId: 'lvl_1',
+      elevation: 0,
+      polygon: [
+        [0, 0],
+        [10, 0],
+        [10, 6],
+        [6, 6],
+        [6, 10],
+        [0, 10],
+      ],
+    }
+    scene.wall_thin_screen = {
+      id: 'wall_thin_screen',
+      type: 'wall',
+      parentId: 'lvl_1',
+      start: [0, 0],
+      end: [4, 0],
+      height: 2.743,
+      thickness: 0.09,
+    }
+
+    const g = compileStructuralFramingGraph(scene)
+    expect(g.vaultAudits[0]!.intrusionCount).toBe(0)
+
+    // 1. Cross-gable cathedral rafters, valley rafters, and front gable studs stay strictly inside exterior envelope
+    const crossPeakY = 3.188 + 0.02 + (5.893 / 2) * 1.0
+    const roofOuterTopAtRidge = crossPeakY + 0.12 * Math.SQRT2
+    const crossRafters = g.members.filter(
+      (m) => m.sourceNodeId === 'roof_cross_1212' && (m.role === 'cathedral-rafter' || m.role === 'valley-rafter'),
+    )
+    expect(crossRafters.length).toBeGreaterThanOrEqual(20)
+    for (const r of crossRafters) {
+      expect(r.start && r.end).toBeTruthy()
+      const maxTopY = Math.max(r.start![1], r.end![1]) + (r.depthM / 2) * Math.SQRT2
+      expect(maxTopY).toBeLessThanOrEqual(roofOuterTopAtRidge + 0.005)
+    }
+
+    const frontWallZ = 6.121 + 0.08
+    const frontStuds = g.members.filter(
+      (m) =>
+        m.sourceNodeId === 'roof_cross_1212' &&
+        (m.role === 'gable-stud' || m.role === 'vault-ridge-post' || m.role === 'vault-clerestory-king'),
+    )
+    expect(frontStuds.length).toBeGreaterThanOrEqual(8)
+    for (const st of frontStuds) {
+      const z = st.start![2]
+      expect(z + st.depthM / 2).toBeLessThanOrEqual(frontWallZ)
+    }
+
+    // 2. ALL thin-heel shed members (purlins, ceiling joists, rafters, sub-fascia) stay strictly below the sloped roof plane
+    const shedMembers = g.members.filter((m) => m.sourceNodeId === 'roof_thin_shed' && m.start && m.end)
+    expect(shedMembers.length).toBeGreaterThanOrEqual(20)
+    const shedHyp = Math.hypot(1, 0.25)
+    for (const m of shedMembers) {
+      for (const pt of [m.start!, m.end!]) {
+        const yRoofAtZ = 2.743 + 0.051 + (-4.0 - pt[2]) * 0.25 // zLowWall = -4.0, zHigh = -8.0
+        const halfVert = m.role === 'common-rafter' ? (m.depthM / 2) * shedHyp : m.depthM / 2
+        expect(pt[1] + halfVert).toBeLessThanOrEqual(yRoofAtZ + 0.005)
+      }
+    }
+
+    // 3. Standard gable ridge beam stays strictly inside gable wall X span and below roof peak
+    const stdRidge = g.members.find(
+      (m) => m.sourceNodeId === 'roof_center_712' && (m.role === 'structural-ridge-beam' || m.role === 'ridge-board'),
+    )
+    expect(stdRidge).toBeDefined()
+    const centerPeakY = 3.188 + 0.02 + (6.121 - 0.52) * (7 / 12)
+    expect(stdRidge!.start![1] + stdRidge!.depthM / 2).toBeLessThanOrEqual(centerPeakY)
+
+    // 4. Concave L-shaped rim joists are mitered strictly inside [0..10] x [0..10] without overshooting or gapping
+    const rims = g.members.filter((m) => m.sourceNodeId === 'slab_l_crawl' && m.role === 'rim-joist')
+    expect(rims.length).toBe(6)
+    const concaveEdge = rims.find((r) => Math.abs(r.center[0] - 6) < 0.2 && r.center[2] > 6)
+    expect(concaveEdge).toBeDefined()
+    // Concave corner at (6, 6) shifts inward to (5.935, 5.935) -> edge length from (5.935, 5.935) to (5.935, 9.935) = 4.000m (zero gap!)
+    expect(concaveEdge!.lengthM).toBeCloseTo(4.0, 2)
+
+    // 5. Thin screen-porch wall framing maintains >= 1cm clearance on each face
+    const thinPlates = g.members.filter((m) => m.sourceNodeId === 'wall_thin_screen' && m.role === 'wall-top-plate')
+    expect(thinPlates.length).toBe(1)
+    expect(thinPlates[0]!.size[2]).toBeLessThanOrEqual(0.071)
+  })
 })

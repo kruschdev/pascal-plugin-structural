@@ -1365,7 +1365,7 @@ export function compileStructuralFramingGraph(
     const h = Math.max(0.1, finiteOr(w.height, 2.743))
     const fullStudH = h - 0.114
     const rawThick = finiteOr(w.thickness, 0.14)
-    const thick = Math.max(0.089, rawThick - 0.025)
+    const thick = Math.max(0.045, Math.min(rawThick - 0.02, Math.max(0.089, rawThick - 0.025)))
     const is2x6 = rawThick >= 0.16 || (/\bexterior\b/i.test(String(w.name ?? '')) && !/\bgarage\b/i.test(String(w.name ?? '')))
     const studMatClass: FramingMaterialClass = is2x6 ? 'spf-2x6' : 'spf-2x4'
     const studNom = is2x6 ? '2x6' : '2x4'
@@ -1585,9 +1585,73 @@ export function compileStructuralFramingGraph(
       if (z > maxZ) maxZ = z
     }
     if (!Number.isFinite(minZ) || !Number.isFinite(maxZ) || maxZ - minZ > 500) continue
+    // Compute signed area in XZ and exact inward-offset miter vertices so perimeter rim joists
+    // stay strictly behind exterior siding/foundation at convex, concave, and collinear corners
+    let signedArea2 = 0
     for (let i = 0; i < poly.length; i++) {
       const [ax, az] = poly[i]!
       const [bx, bz] = poly[(i + 1) % poly.length]!
+      signedArea2 += ax * bz - bx * az
+    }
+    const inwardSign = signedArea2 >= 0 ? 1 : -1
+    const rimInsetM = 0.065
+    const nPoly = poly.length
+    const offsetPoly: Array<[number, number]> = []
+    for (let i = 0; i < nPoly; i++) {
+      const prev = poly[(i - 1 + nPoly) % nPoly]!
+      const curr = poly[i]!
+      const next = poly[(i + 1) % nPoly]!
+      const e1x = curr[0] - prev[0]
+      const e1z = curr[1] - prev[1]
+      const e2x = next[0] - curr[0]
+      const e2z = next[1] - curr[1]
+      const l1 = Math.hypot(e1x, e1z)
+      const l2 = Math.hypot(e2x, e2z)
+      if (l1 < 1e-6 || l2 < 1e-6) {
+        offsetPoly.push([curr[0], curr[1]])
+        continue
+      }
+      const u1x = e1x / l1
+      const u1z = e1z / l1
+      const u2x = e2x / l2
+      const u2z = e2z / l2
+      const n1x = -u1z * inwardSign
+      const n1z = u1x * inwardSign
+      const n2x = -u2z * inwardSign
+      const n2z = u2x * inwardSign
+      // Intersect offset edge 1 (p1 + t*u1) with offset edge 2 (p2 + s*u2)
+      const p1x = curr[0] + n1x * rimInsetM
+      const p1z = curr[1] + n1z * rimInsetM
+      const p2x = curr[0] + n2x * rimInsetM
+      const p2z = curr[1] + n2z * rimInsetM
+      const denom = u1x * u2z - u1z * u2x
+      if (Math.abs(denom) < 1e-4) {
+        if (u1x * u2x + u1z * u2z >= 0) {
+          // True 0° collinear vertex: shift straight inward along edge normal
+          offsetPoly.push([p2x, p2z])
+        } else {
+          // 180° hairpin reversal: step inward along -u1 rather than perpendicular outside the spike
+          offsetPoly.push([curr[0] - u1x * rimInsetM, curr[1] - u1z * rimInsetM])
+        }
+      } else {
+        const dx = p2x - p1x
+        const dz = p2z - p1z
+        const t = (dx * u2z - dz * u2x) / denom
+        const mx = p1x + t * u1x
+        const mz = p1z + t * u1z
+        const miterDist = Math.hypot(mx - curr[0], mz - curr[1])
+        const maxMiter = rimInsetM * 3.0
+        if (miterDist > maxMiter && miterDist > 1e-6) {
+          const s = maxMiter / miterDist
+          offsetPoly.push([curr[0] + (mx - curr[0]) * s, curr[1] + (mz - curr[1]) * s])
+        } else {
+          offsetPoly.push([mx, mz])
+        }
+      }
+    }
+    for (let i = 0; i < nPoly; i++) {
+      const [ax, az] = offsetPoly[i]!
+      const [bx, bz] = offsetPoly[(i + 1) % nPoly]!
       const edgeLen = Math.hypot(bx - ax, bz - az)
       if (!Number.isFinite(edgeLen) || edgeLen < 0.15) continue
       const ang = -Math.atan2(bz - az, bx - ax)
@@ -2375,29 +2439,46 @@ export function compileStructuralFramingGraph(
           (v) => Math.abs(v.ridgeCenterCoord - px) <= 0.60,
         ) ?? null
 
-      // When vaulted, seat cathedral & valley rafters strictly ABOVE the interior drywall plane
-      // (clearing the flat collar-tie knee + 2x8 half-depth so zero rafters poke into the room!)
+      // Seat cathedral & valley rafters strictly BELOW the exterior roof sheathing plane
+      // using exact vertical plumb half-depth ((d/2) * sqrt(1 + slope^2) + sheathing clearance),
+      // while clearing any vaulted drywall knee without ever poking through the outer roof slab!
+      const slopeHyp = Math.hypot(1, slope)
+      let crossRafterDepthM = 0.184
+      let crossRafterHalfVertM = (crossRafterDepthM / 2) * slopeHyp
+      let crossRafterDropY = crossRafterHalfVertM + 0.01
       let vaultRafterLiftM = 0
       if (matchedVault) {
         const halfFlat = matchedVault.flatStripWidthM / 2
-        const yDrywallAtKnee = matchedVault.levelY + matchedVault.peakHeightM
-        const yRequiredCenterAtKnee = yDrywallAtKnee + 0.025 + 0.115
-        const yCurrentCenterAtKnee = peakY - halfFlat * slope - 0.05
-        vaultRafterLiftM = Math.max(0, yRequiredCenterAtKnee - yCurrentCenterAtKnee)
+        const yDrywallClearAtKnee = matchedVault.levelY + matchedVault.peakHeightM + 0.025
+        const roofOuterTopAtKnee = peakY - halfFlat * slope + 0.105 * slopeHyp
+        const availVertM = Math.max(0.08, roofOuterTopAtKnee - yDrywallClearAtKnee)
+        if (availVertM < crossRafterDepthM * slopeHyp + 0.01) {
+          // Thin roof heel: fit rafter cleanly inside the available drywall-to-shingle cavity (0 intrusions & 0 protrusions)
+          crossRafterDepthM = Math.max(0.06, (availVertM - 0.01) / slopeHyp)
+          crossRafterHalfVertM = (crossRafterDepthM / 2) * slopeHyp
+          crossRafterDropY = crossRafterHalfVertM + 0.01
+        }
+        const yRequiredCenterAtKnee = yDrywallClearAtKnee + crossRafterHalfVertM + 0.005
+        const yCurrentCenterAtKnee = peakY - halfFlat * slope - crossRafterDropY
+        const maxRoofSafeLiftM = Math.max(0, roofOuterTopAtKnee - (yCurrentCenterAtKnee + crossRafterHalfVertM) - 0.005)
+        vaultRafterLiftM = Math.min(maxRoofSafeLiftM, Math.max(0, yRequiredCenterAtKnee - yCurrentCenterAtKnee))
       }
       const effPeakY = peakY + vaultRafterLiftM
+      const frontRidgeEndZ = frontWallZ - projSign * 0.04
 
       // Ridge Member: Structural LVL Ridge Beam when vaulted (IRC R802.3.1), else 2×10 Ridge Board
+      const ridgeDepthM = matchedVault ? 0.302 : 0.24
+      const ridgeCenterDropY = Math.max(crossRafterDropY, ridgeDepthM / 2 + 0.015)
       const ridgeId = addSegMember({
         role: matchedVault ? 'structural-ridge-beam' : 'ridge-board',
         system: matchedVault ? 'vault-framing' : 'standard-roof',
         visualBucket: 'header-beam',
         materialClass: matchedVault ? 'lvl' : 'syp-2x10',
         nominalSize: matchedVault ? '(2) 1-3/4"x11-7/8" LVL' : '2x10',
-        start: [px, effPeakY - (matchedVault ? 0.14 : 0.08), zPeakHit],
-        end: [px, effPeakY - (matchedVault ? 0.14 : 0.08), frontTipZ],
+        start: [px, effPeakY - ridgeCenterDropY, zPeakHit],
+        end: [px, effPeakY - ridgeCenterDropY, frontRidgeEndZ],
         widthM: matchedVault ? 0.089 : 0.045,
-        depthM: matchedVault ? 0.302 : 0.24,
+        depthM: ridgeDepthM,
         sourceNodeId: segId,
         vaultId: matchedVault?.nodeId,
         codeRef: matchedVault ? 'IRC R802.3.1' : 'IRC R802.3',
@@ -2408,7 +2489,13 @@ export function compileStructuralFramingGraph(
         vaultStructuralRidgeIds.set(matchedVault.nodeId, list)
       }
 
-      // Twin 2×10 Valley Rafters
+      // Twin 2×10 Valley Rafters (depth & plumb drop coupled to crossRafterDepthM so upper corners never pierce the roof slab)
+      const valleyWidthM = 0.076
+      const valleyDepthM = Math.min(0.24, Math.max(0.10, crossRafterDepthM * 1.12))
+      const valleyDropY = Math.max(
+        crossRafterDropY + 0.015,
+        (valleyDepthM / 2) * slopeHyp + (valleyWidthM / 2) * slope + 0.01,
+      )
       for (const side of [-1, 1] as const) {
         const vEaveZ = valleyZ(halfSpan)
         const vId = addSegMember({
@@ -2417,10 +2504,10 @@ export function compileStructuralFramingGraph(
           visualBucket: 'header-beam',
           materialClass: 'syp-2x10',
           nominalSize: '(2) 2x10',
-          start: [px, effPeakY - 0.06, zPeakHit],
-          end: [px + side * halfSpan, yBase + wallH + vaultRafterLiftM - 0.04, vEaveZ],
-          widthM: 0.076,
-          depthM: 0.24,
+          start: [px, effPeakY - valleyDropY, zPeakHit],
+          end: [px + side * halfSpan, yBase + wallH + vaultRafterLiftM - valleyDropY, vEaveZ],
+          widthM: valleyWidthM,
+          depthM: valleyDepthM,
           sourceNodeId: segId,
           vaultId: matchedVault?.nodeId,
           codeRef: 'IRC R802.3',
@@ -2453,10 +2540,10 @@ export function compileStructuralFramingGraph(
             visualBucket: 'stud-rafter',
             materialClass: 'syp-2x8',
             nominalSize: '2x8',
-            start: [px, effPeakY - 0.05, rz],
-            end: [px + side * maxDxAtZ, endY - 0.05, rz],
+            start: [px, effPeakY - crossRafterDropY, rz],
+            end: [px + side * maxDxAtZ, endY - crossRafterDropY, rz],
             widthM: 0.038,
-            depthM: 0.184,
+            depthM: crossRafterDepthM,
             sourceNodeId: segId,
             vaultId: matchedVault?.nodeId,
             codeRef: 'IRC R802.4',
@@ -2590,6 +2677,10 @@ export function compileStructuralFramingGraph(
       }
 
       // Front Cross-Gable End Wall Framing — WITH TRUE CLERESTORY WINDOW ROUGH OPENINGS when vaulted!
+      // frontWallZ is the exterior siding plane (three-roof extrudes inward 0.14m along -projSign),
+      // so center all gable-wall framing strictly inside the wall cavity at frontStudZ!
+      const frontStudZ = frontWallZ - projSign * 0.075
+      const frontStudDepthM = matchedVault ? 0.115 : 0.089
       const clerestoryWins = matchedVault?.southClerestoryWindows ?? []
       const wallBotY = matchedVault ? matchedVault.levelY + matchedVault.baseWallHeightM + 0.04 : yBase + 0.04
 
@@ -2606,8 +2697,8 @@ export function compileStructuralFramingGraph(
           visualBucket: 'header-beam',
           materialClass: 'syp-2x8',
           nominalSize: '(2) 2x8',
-          start: [wMinX - 0.038, wTopY + hdrDepth / 2, frontWallZ],
-          end: [wMaxX + 0.038, wTopY + hdrDepth / 2, frontWallZ],
+          start: [wMinX - 0.038, wTopY + hdrDepth / 2, frontStudZ],
+          end: [wMaxX + 0.038, wTopY + hdrDepth / 2, frontStudZ],
           widthM: 0.089,
           depthM: hdrDepth,
           sourceNodeId: segId,
@@ -2620,8 +2711,8 @@ export function compileStructuralFramingGraph(
           visualBucket: 'header-beam',
           materialClass: 'spf-2x6',
           nominalSize: '(2) 2x6',
-          start: [wMinX, wBotY - 0.038, frontWallZ],
-          end: [wMaxX, wBotY - 0.038, frontWallZ],
+          start: [wMinX, wBotY - 0.038, frontStudZ],
+          end: [wMaxX, wBotY - 0.038, frontStudZ],
           widthM: 0.089,
           depthM: 0.076,
           sourceNodeId: segId,
@@ -2640,15 +2731,15 @@ export function compileStructuralFramingGraph(
             visualBucket: 'stud-rafter',
             materialClass: 'spf-2x6',
             nominalSize: '2x6',
-            start: [jx, wallBotY, frontWallZ],
-            end: [jx, wTopY, frontWallZ],
+            start: [jx, wallBotY, frontStudZ],
+            end: [jx, wTopY, frontStudZ],
             widthM: 0.038,
-            depthM: 0.14,
+            depthM: frontStudDepthM,
             sourceNodeId: segId,
             vaultId: matchedVault!.nodeId,
           })
           if (hdrId && jackId) addEdge('BEARS_ON', hdrId, jackId)
-          const kTopY = effPeakY - Math.abs(kx - px) * slope - 0.08
+          const kTopY = effPeakY - Math.abs(kx - px) * slope - crossRafterDropY
           if (kTopY > wallBotY + 0.15) {
             addSegMember({
               role: 'vault-clerestory-king',
@@ -2656,10 +2747,10 @@ export function compileStructuralFramingGraph(
               visualBucket: 'stud-rafter',
               materialClass: 'spf-2x6',
               nominalSize: '2x6',
-              start: [kx, wallBotY, frontWallZ],
-              end: [kx, kTopY, frontWallZ],
+              start: [kx, wallBotY, frontStudZ],
+              end: [kx, kTopY, frontStudZ],
               widthM: 0.038,
-              depthM: 0.14,
+              depthM: frontStudDepthM,
               sourceNodeId: segId,
               vaultId: matchedVault!.nodeId,
             })
@@ -2669,7 +2760,7 @@ export function compileStructuralFramingGraph(
 
       // Center Structural Ridge Bearing Post at front gable peak (between twin clerestory windows -> down to wall/transfer header!)
       if (matchedVault && ridgeId) {
-        const postTopY = effPeakY - 0.29
+        const postTopY = effPeakY - ridgeCenterDropY - ridgeDepthM / 2
         if (postTopY > wallBotY + 0.2) {
           const ridgePostId = addSegMember({
             role: 'vault-ridge-post',
@@ -2677,10 +2768,10 @@ export function compileStructuralFramingGraph(
             visualBucket: 'header-beam',
             materialClass: 'spf-2x6',
             nominalSize: '(3) 2x6 King Post',
-            start: [px, wallBotY, frontWallZ],
-            end: [px, postTopY, frontWallZ],
+            start: [px, wallBotY, frontStudZ],
+            end: [px, postTopY, frontStudZ],
             widthM: 0.114,
-            depthM: 0.14,
+            depthM: frontStudDepthM,
             sourceNodeId: segId,
             vaultId: matchedVault.nodeId,
             codeRef: 'IRC R802.3.1 / R502.6',
@@ -2692,7 +2783,7 @@ export function compileStructuralFramingGraph(
       // 16" OC Front Cross-Gable End Studs (automatically split into top/bottom cripples around clerestory windows!)
       for (let dx = -halfSpan + 0.25; dx <= halfSpan - 0.25; dx += OC) {
         const wx = px + dx
-        const topY = effPeakY - Math.abs(dx) * slope - 0.08
+        const topY = effPeakY - Math.abs(dx) * slope - crossRafterDropY
         if (topY <= wallBotY + 0.14) continue
 
         // Skip center ridge post footprint if vaulted
@@ -2705,14 +2796,14 @@ export function compileStructuralFramingGraph(
           emitVerticalGableStudWithDuctCripples(
             segId,
             wx,
-            frontWallZ,
+            frontStudZ,
             wallBotY,
             topY,
             matchedVault ? 'vault-framing' : 'standard-roof',
             matchedVault ? 'spf-2x6' : 'spf-2x4',
             matchedVault ? '2x6' : '2x4',
             0.038,
-            matchedVault ? 0.14 : 0.089,
+            frontStudDepthM,
             matchedVault?.nodeId,
           )
         } else if (wx > hitWin.x - hitWin.width / 2 + 0.03 && wx < hitWin.x + hitWin.width / 2 - 0.03) {
@@ -2722,14 +2813,14 @@ export function compileStructuralFramingGraph(
             emitVerticalGableStudWithDuctCripples(
               segId,
               wx,
-              frontWallZ,
+              frontStudZ,
               wallBotY,
               sillBotY,
               'vault-framing',
               'spf-2x6',
               '2x6',
               0.038,
-              0.14,
+              frontStudDepthM,
               matchedVault!.nodeId,
             )
           }
@@ -2738,21 +2829,22 @@ export function compileStructuralFramingGraph(
             emitVerticalGableStudWithDuctCripples(
               segId,
               wx,
-              frontWallZ,
+              frontStudZ,
               hdrTopY,
               topY,
               'vault-framing',
               'spf-2x6',
               '2x6',
               0.038,
-              0.14,
+              frontStudDepthM,
               matchedVault!.nodeId,
             )
           }
         }
       }
 
-      // Front Cross-Gable Barge / Fly Rafters
+      // Front Cross-Gable Barge / Fly Rafters (seated strictly behind front rake trim & below shingles!)
+      const bargeZ = frontTipZ - projSign * 0.055
       for (const side of [-1, 1] as const) {
         addSegMember({
           role: 'barge-rafter',
@@ -2760,10 +2852,10 @@ export function compileStructuralFramingGraph(
           visualBucket: 'plate-joist-brace',
           materialClass: 'syp-2x8',
           nominalSize: '2x8',
-          start: [px, effPeakY - 0.04, frontTipZ],
-          end: [px + side * (halfSpan + sideOv), effPeakY - (halfSpan + sideOv) * slope - 0.04, frontTipZ],
+          start: [px, effPeakY - crossRafterDropY, bargeZ],
+          end: [px + side * (halfSpan + sideOv), effPeakY - (halfSpan + sideOv) * slope - crossRafterDropY, bargeZ],
           widthM: 0.038,
-          depthM: 0.184,
+          depthM: crossRafterDepthM,
           sourceNodeId: segId,
           vaultId: matchedVault?.nodeId,
         })
@@ -2846,16 +2938,20 @@ export function compileStructuralFramingGraph(
               v.runMax + 0.1,
             ) !== null,
         ) ?? null
+      const stdRidgeW = ridgeVault ? 0.089 : 0.045
+      const stdRidgeD = ridgeVault ? 0.302 : 0.26
+      const stdRidgeTopY = peakY - (stdRidgeW / 2) * slope - 0.005
+      const stdRidgeCenterY = stdRidgeTopY - stdRidgeD / 2
       pushRoofSeg(
         ridgeVault ? 'structural-ridge-beam' : 'ridge-board',
         ridgeVault ? 'vault-framing' : 'standard-roof',
         'header-beam',
         ridgeVault ? 'lvl' : 'syp-2x10',
         ridgeVault ? '(2) 1-3/4"x11-7/8" LVL' : '2x10',
-        [xMinOut, peakY - 0.08, pz],
-        [xMaxOut, peakY - 0.08, pz],
-        ridgeVault ? 0.089 : 0.045,
-        ridgeVault ? 0.302 : 0.26,
+        [xStart, stdRidgeCenterY, pz],
+        [xEnd, stdRidgeCenterY, pz],
+        stdRidgeW,
+        stdRidgeD,
         ridgeVault?.nodeId,
         ridgeVault ? 'IRC R802.3.1' : 'IRC R802.3',
       )
@@ -3169,15 +3265,17 @@ export function compileStructuralFramingGraph(
             isSouthJack = true
           }
         }
+        const gableRafterDropY = Math.max(0.06, (0.184 / 2) * Math.hypot(1, slope) - 0.035)
         if (southRunEff > 0.18) {
+          const sRunTrim = Math.max(0.15, southRunEff - (isSouthJack ? 0 : 0.03))
           pushRoofSeg(
             isSouthJack ? 'jack-rafter' : 'common-rafter',
             'standard-roof',
             'stud-rafter',
             'syp-2x8',
             '2x8',
-            [cx, peakY - 0.06, pz],
-            [cx, peakY - southRunEff * slope - 0.06, pz + southRunEff],
+            [cx, peakY - gableRafterDropY, pz],
+            [cx, peakY - sRunTrim * slope - gableRafterDropY, pz + sRunTrim],
             0.038,
             0.184,
             undefined,
@@ -3186,14 +3284,15 @@ export function compileStructuralFramingGraph(
         }
 
         // North Rafter (always above vault north-clip clearance)
+        const nRunTrim = Math.max(0.15, actualNorth + northOv - (northClipped ? 0 : 0.03))
         pushRoofSeg(
           'common-rafter',
           'standard-roof',
           'stud-rafter',
           'syp-2x8',
           '2x8',
-          [cx, peakY - 0.06, pz],
-          [cx, peakY - (actualNorth + northOv) * slope - 0.06, pz - actualNorth - northOv],
+          [cx, peakY - gableRafterDropY, pz],
+          [cx, peakY - nRunTrim * slope - gableRafterDropY, pz - nRunTrim],
           0.038,
           0.184,
           undefined,
@@ -3673,9 +3772,50 @@ export function compileStructuralFramingGraph(
         return shedVaults.every((v) => !measureSegmentVaultIntrusion(wa, wb, v, depthM).intrudes)
       }
 
-      pushRoofSeg('purlin-beam', 'standard-roof', 'header-beam', 'syp-2x10', '(2) 2x10', [xStart, yHigh - 0.12, zHigh], [xEnd, yHigh - 0.12, zHigh], 0.076, 0.235)
-      pushRoofSeg('purlin-beam', 'standard-roof', 'header-beam', 'syp-2x10', '(2) 2x10', [xStart, yBase + 0.04, zLowWall], [xEnd, yBase + 0.04, zLowWall], 0.095, 0.235)
-      pushRoofSeg('sub-fascia', 'standard-roof', 'plate-joist-brace', 'syp-2x8', '2x6', [xStart - ov * 0.5, yLowEave - 0.04, zLowEave], [xEnd + ov * 0.5, yLowEave - 0.04, zLowEave], 0.038, 0.14)
+      const shedRafterDepthM = 0.14
+      const shedRafterDropY = (shedRafterDepthM / 2) * Math.hypot(1, slope) + 0.015
+      const shedPlateClearY = yBase + 0.038
+      const highPurlinZ = zHigh + 0.04
+      const highPurlinTopY = yHigh - (0.04 + 0.038) * slope - 0.02
+      const highPurlinDepthM = Math.min(0.20, Math.max(0.089, highPurlinTopY - shedPlateClearY))
+      pushRoofSeg(
+        'purlin-beam',
+        'standard-roof',
+        'header-beam',
+        'syp-2x10',
+        '(2) 2x10',
+        [xStart, highPurlinTopY - highPurlinDepthM / 2, highPurlinZ],
+        [xEnd, highPurlinTopY - highPurlinDepthM / 2, highPurlinZ],
+        0.076,
+        highPurlinDepthM,
+      )
+      const lowPurlinZ = zLowWall - 0.04
+      const lowPurlinTopY = yLowWall + (0.04 - 0.0425) * slope - 0.02
+      const lowPurlinDepthM = Math.min(0.14, Math.max(0.038, lowPurlinTopY - yBase))
+      pushRoofSeg(
+        'purlin-beam',
+        'standard-roof',
+        'header-beam',
+        'syp-2x10',
+        '(2) 2x10',
+        [xStart, lowPurlinTopY - lowPurlinDepthM / 2, lowPurlinZ],
+        [xEnd, lowPurlinTopY - lowPurlinDepthM / 2, lowPurlinZ],
+        0.085,
+        lowPurlinDepthM,
+      )
+      const subFasciaTrimZ = 0.045
+      const eaveTrimZ = 0.04
+      pushRoofSeg(
+        'sub-fascia',
+        'standard-roof',
+        'plate-joist-brace',
+        'syp-2x8',
+        '2x6',
+        [xStart, yLowEave + subFasciaTrimZ * slope - shedRafterDropY, zLowEave - subFasciaTrimZ],
+        [xEnd, yLowEave + subFasciaTrimZ * slope - shedRafterDropY, zLowEave - subFasciaTrimZ],
+        0.038,
+        0.12,
+      )
 
       const zMid = (zHigh + zLowWall) / 2
       const yMid = (yHigh + yLowWall) / 2
@@ -3692,29 +3832,47 @@ export function compileStructuralFramingGraph(
         isShedSegClear,
       )
 
+      const shedJoistCenterY = yBase + 0.06
+      const shedJoistDepthM = 0.14
+      const minRoofYForJoist = shedJoistCenterY + shedJoistDepthM / 2 + 0.01
+      const joistLowInsetZ =
+        slope > 1e-4 ? Math.max(0.04, (minRoofYForJoist - yLowWall) / slope) : 0.04
+
       let idx = 0
       for (let rx = xStart; rx <= xEnd + 0.05; rx += OC) {
         const cx = Math.min(rx, xEnd)
-        // Clip shed ceiling joists cleanly outside any overlapping vaulted ceiling
-        const wJoistA = rotPt([cx, yBase + 0.06, zHigh])
-        const wJoistB = rotPt([cx, yBase + 0.06, zLowWall])
-        for (const [ja, jb] of clipWorldSegOutsideVaults(wJoistA, wJoistB, shedVaults, 0.25)) {
-          for (const [hja, hjb] of clipSegmentOutsideHvac(ja, jb, hvacGeometry, 0.019, 0.035, 0.08)) {
-            addSegMember({
-              role: 'ceiling-joist',
-              system: 'standard-roof',
-              visualBucket: 'plate-joist-brace',
-              materialClass: 'syp-2x8',
-              nominalSize: '2x6',
-              start: hja,
-              end: hjb,
-              widthM: 0.038,
-              depthM: 0.16,
-              sourceNodeId: segId,
-            })
+        // Clip shed ceiling joists cleanly outside any overlapping vaulted ceiling AND below thin-heel roof slope
+        if (zLowWall - joistLowInsetZ > zHigh + 0.19) {
+          const wJoistA = rotPt([cx, shedJoistCenterY, zHigh + 0.04])
+          const wJoistB = rotPt([cx, shedJoistCenterY, zLowWall - joistLowInsetZ])
+          for (const [ja, jb] of clipWorldSegOutsideVaults(wJoistA, wJoistB, shedVaults, 0.25)) {
+            for (const [hja, hjb] of clipSegmentOutsideHvac(ja, jb, hvacGeometry, 0.019, 0.035, 0.08)) {
+              addSegMember({
+                role: 'ceiling-joist',
+                system: 'standard-roof',
+                visualBucket: 'plate-joist-brace',
+                materialClass: 'syp-2x8',
+                nominalSize: '2x6',
+                start: hja,
+                end: hjb,
+                widthM: 0.038,
+                depthM: shedJoistDepthM,
+                sourceNodeId: segId,
+              })
+            }
           }
         }
-        pushRoofSeg('common-rafter', 'standard-roof', 'stud-rafter', 'syp-2x8', '2x6', [cx, yHigh - 0.05, zHigh], [cx, yLowEave - 0.05, zLowEave], 0.038, 0.16)
+        pushRoofSeg(
+          'common-rafter',
+          'standard-roof',
+          'stud-rafter',
+          'syp-2x8',
+          '2x6',
+          [cx, yHigh - shedRafterDropY, zHigh],
+          [cx, yLowEave + eaveTrimZ * slope - shedRafterDropY, zLowEave - eaveTrimZ],
+          0.038,
+          shedRafterDepthM,
+        )
         if (!meta.openSides && idx % 3 === 0 && cx > xStart + 0.25 && cx < xEnd - 0.25) {
           pushSecondaryBraceHvacClear(
             'truss-web',
