@@ -14,6 +14,7 @@ import {
   findImmediateLowerWalledLevel,
 } from '@kruschdev/pascal-mep-kernel'
 import { deriveRequiredFirestops } from './fireblocking'
+import { resolveVaultedCeilingSpecsFromScene } from './framing-graph'
 import { evaluateBracedWallLines } from './load-path'
 import {
   clusterLevelFootprints,
@@ -1135,6 +1136,117 @@ export function autopopulateStructuralScene(
       attachedNodeIds: [assemblyId],
       name: `LTP4 Lateral Tie Plates (x${clipQty} rim-to-plate shear transfer)`,
     })
+
+    // 6B. Per-Room Vaulted / Cathedral Ceiling Structural Transfer Beams & Sloped Hangers
+    const levelVaults = resolveVaultedCeilingSpecsFromScene(nodes, (n) => {
+      const lvl = resolveNodeLevelId(nodes, n as SceneNodeLike)
+      const lvlNode = lvl ? nodes[lvl] : undefined
+      return typeof lvlNode?.elevation === 'number' && Number.isFinite(lvlNode.elevation) ? lvlNode.elevation : 0
+    }).filter((v) => {
+      const ceilNode = nodes[v.nodeId]
+      return ceilNode ? belongsToLevel(nodes, ceilNode, levelId) : false
+    })
+
+    for (const v of levelVaults) {
+      const vaultSpanFt = Math.max(8, (v.spanMax - v.spanMin) * METERS_TO_FEET)
+      const vaultRunM = Math.max(0.5, v.runMax - v.runMin)
+      const collarTieCount = Math.ceil(vaultRunM / (roofSizing.spacingIn * INCHES_TO_METERS)) + 1
+
+      // North Archway LVL Transfer Header (carries clipped North vault gable wall across open Dining/Kitchen archway)
+      if (v.northArchBeam) {
+        const ab = v.northArchBeam
+        const archSpanFt = Math.max(4, (ab.openMaxX - ab.openMinX) * METERS_TO_FEET)
+        const archBeam = sizeBeamOrHeader({
+          spanFt: archSpanFt,
+          tributaryWidthFt: Number((vaultSpanFt * 0.35).toFixed(1)),
+          role: 'header',
+          preferredFamily: 'lvl',
+          liveLoadPsf: design.roofLiveLoadPsf,
+          snowLoadPsf: design.groundSnowPsf,
+          deadLoadPsf: design.roofDeadLoadPsf,
+          species: design.species,
+        })
+        const archDepthM = archBeam.entry.depthIn * INCHES_TO_METERS
+        const archId = nextId('strbm')
+        createdNodes.push({
+          id: archId,
+          type: 'structural:beam',
+          name: `Vault North Archway Transfer Beam (${archBeam.entry.designation}) — ${v.name}`,
+          parentId: levelId,
+          start: [Number(ab.openMinX.toFixed(4)), Number(v.runMin.toFixed(4))],
+          end: [Number(ab.openMaxX.toFixed(4)), Number(v.runMin.toFixed(4))],
+          elevationY: Number((levelBaseY + ab.bottomYM + archDepthM / 2).toFixed(3)),
+          role: 'header',
+          beamType: archBeam.entry.family,
+          designation: archBeam.entry.designation,
+          plyCount: archBeam.entry.plyCount,
+          widthIn: archBeam.entry.widthIn,
+          depthIn: archBeam.entry.depthIn,
+          species: design.species,
+          mountStyle: 'flush',
+          tributaryWidthFt: Number((vaultSpanFt * 0.35).toFixed(1)),
+          liveLoadPsf: design.roofLiveLoadPsf,
+          deadLoadPsf: design.roofDeadLoadPsf,
+          snowLoadPsf: design.groundSnowPsf,
+          bearingLengthIn: Math.max(3.5, Math.ceil(archBeam.requiredBearingIn * 2) / 2),
+          jackStudsEachEnd: archBeam.jackStudsEachEnd,
+          endReactionLbs: archBeam.shearLbs,
+          metadata: { vaultCeilingId: v.nodeId, vaultRole: 'north-arch-beam' },
+        })
+      }
+
+      // South Entry Vestibule Transfer Header (carries South cathedral gable ridge post over projecting vestibule bay)
+      if (v.flatExtensionBounds) {
+        const ext = v.flatExtensionBounds
+        const vestSpanFt = Math.max(4, (ext.xMax - ext.xMin) * METERS_TO_FEET)
+        const vestBeam = sizeBeamOrHeader({
+          spanFt: vestSpanFt,
+          tributaryWidthFt: Number((vaultSpanFt * 0.5).toFixed(1)),
+          role: 'header',
+          preferredFamily: 'lvl',
+          liveLoadPsf: design.roofLiveLoadPsf,
+          snowLoadPsf: design.groundSnowPsf,
+          deadLoadPsf: design.roofDeadLoadPsf,
+          species: design.species,
+        })
+        const vestDepthM = vestBeam.entry.depthIn * INCHES_TO_METERS
+        const vestId = nextId('strbm')
+        createdNodes.push({
+          id: vestId,
+          type: 'structural:beam',
+          name: `Vault South Gable Transfer Header (${vestBeam.entry.designation}) — ${v.name}`,
+          parentId: levelId,
+          start: [Number(ext.xMin.toFixed(4)), Number(v.runMax.toFixed(4))],
+          end: [Number(ext.xMax.toFixed(4)), Number(v.runMax.toFixed(4))],
+          elevationY: Number((levelBaseY + v.baseWallHeightM - vestDepthM / 2).toFixed(3)),
+          role: 'header',
+          beamType: vestBeam.entry.family,
+          designation: vestBeam.entry.designation,
+          plyCount: vestBeam.entry.plyCount,
+          widthIn: vestBeam.entry.widthIn,
+          depthIn: vestBeam.entry.depthIn,
+          species: design.species,
+          mountStyle: 'flush',
+          tributaryWidthFt: Number((vaultSpanFt * 0.5).toFixed(1)),
+          liveLoadPsf: design.roofLiveLoadPsf,
+          deadLoadPsf: design.roofDeadLoadPsf,
+          snowLoadPsf: design.groundSnowPsf,
+          bearingLengthIn: Math.max(3.5, Math.ceil(vestBeam.requiredBearingIn * 2) / 2),
+          jackStudsEachEnd: vestBeam.jackStudsEachEnd,
+          endReactionLbs: vestBeam.shearLbs,
+          metadata: { vaultCeilingId: v.nodeId, vaultRole: 'south-vestibule-transfer' },
+        })
+      }
+
+      // Sloped/Skewed Cathedral Collar-Tie & Rafter Hangers (`LSSU210` @ 2 per collar tie)
+      emitConnector({
+        sku: 'LSSU210',
+        position: [v.ridgeCenterCoord, levelBaseY + v.peakHeightM, (v.runMin + v.runMax) / 2],
+        quantity: collarTieCount * 2,
+        attachedNodeIds: [assemblyId, v.nodeId],
+        name: `LSSU210 Sloped Cathedral Collar-Tie Hangers (x${collarTieCount * 2} @ ${roofSizing.spacingIn}" OC — ${v.name})`,
+      })
+    }
   }
 
   // 7. Lateral Bracing, High-Wind Uplift Straps & Seismic Hold-Downs / Plate Washers
