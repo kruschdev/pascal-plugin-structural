@@ -705,7 +705,7 @@ export function autopopulateStructuralScene(
           }
         }
       }
-      const minBayFrac = Math.min(0.08, 0.9 / Math.max(1.0, girderLenM))
+      const minBayFrac = Math.min(0.08, 0.9 / Math.max(1.0, girderLenM), 0.5 / Math.max(1, postBays))
       const baySplitFracs: number[] = [0]
       for (let p = 1; p < postBays; p++) {
         let t = p / postBays
@@ -717,14 +717,23 @@ export function autopopulateStructuralScene(
           const candHi = hit[1] + 0.04 / girderLenM
           const loOk = candLo >= minT && !parallelOpeningIntervals.some(([a, b]) => candLo >= a && candLo <= b)
           const hiOk = candHi <= maxT && !parallelOpeningIntervals.some(([a, b]) => candHi >= a && candHi <= b)
-          if (loOk && hiOk) {
+          const splitIdx = baySplitFracs.length
+          const prevT = baySplitFracs[splitIdx - 1] ?? 0
+          const minSplitT = prevT + minBayFrac
+          const maxSplitT = 1 - (postBays - splitIdx) * minBayFrac
+          const loValid = loOk && candLo >= minSplitT && candLo <= maxSplitT
+          const hiValid = hiOk && candHi >= minSplitT && candHi <= maxSplitT
+          if (loValid && hiValid) {
             t = Math.abs(t - candLo) <= Math.abs(candHi - t) ? candLo : candHi
-          } else if (loOk) {
+          } else if (loValid) {
             t = candLo
-          } else if (hiOk) {
+          } else if (hiValid) {
             t = candHi
           }
         }
+        const splitIdx = baySplitFracs.length
+        const prevT = baySplitFracs[splitIdx - 1] ?? 0
+        t = Math.min(1 - (postBays - splitIdx) * minBayFrac, Math.max(prevT + minBayFrac, t))
         baySplitFracs.push(t)
       }
       baySplitFracs.push(1)

@@ -972,4 +972,113 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
     expect(thinPlates[0]!.size).toBeDefined()
     expect(thinPlates[0]!.size![2]).toBeLessThanOrEqual(0.071)
   })
+
+  test('Stepped-up gable bearing, raised-heel shed cripples, collar-tie top-edge clearance & barge inset', () => {
+    const scene = makeVaultedCrossGableScene(true)
+    // Add 9'-0" (2.743m) supporting walls under the stepped-up 10'-5.5" (3.188m) center gable
+    scene.wall_kitchen_west = {
+      id: 'wall_kitchen_west',
+      type: 'wall',
+      parentId: 'lvl_1',
+      start: [-3.53, -3.65],
+      end: [-3.53, -1.85],
+      height: 2.743,
+      thickness: 0.15,
+    }
+    scene.wall_kitchen_east = {
+      id: 'wall_kitchen_east',
+      type: 'wall',
+      parentId: 'lvl_1',
+      start: [2.21, -3.65],
+      end: [2.21, -1.85],
+      height: 2.743,
+      thickness: 0.15,
+    }
+    // Add a raised-heel 3:12 shed roof (wallHeight = 0.368m > 0.12m)
+    scene.roof_raised_shed = {
+      id: 'roof_raised_shed',
+      type: 'roof-segment',
+      parentId: 'roof_root',
+      roofType: 'shed',
+      position: [-0.66, 2.743, -5.95],
+      rotation: Math.PI,
+      width: 5.9,
+      depth: 4.6,
+      pitch: 14.0362,
+      overhang: 0.305,
+      wallHeight: 0.368,
+      metadata: { openSides: false },
+    }
+
+    const g = compileStructuralFramingGraph(scene)
+
+    // 1. Non-vaulted ceiling joists under stepped-up center gable bear at 2.743 + 0.08 = 2.823m (NOT floating at 3.27m)
+    const centerJoists = g.members.filter((m) => m.sourceNodeId === 'roof_center_712' && m.role === 'ceiling-joist')
+    expect(centerJoists.length).toBeGreaterThanOrEqual(5)
+    for (const j of centerJoists) {
+      expect(j.start![1]).toBeCloseTo(2.743 + 0.08, 2)
+    }
+
+    // 2. Raised-heel shed emits vertical wall-cripple studs connecting ceiling joist plane to raised purlins
+    const shedCripples = g.members.filter((m) => m.sourceNodeId === 'roof_raised_shed' && m.role === 'wall-cripple')
+    expect(shedCripples.length).toBeGreaterThanOrEqual(10)
+
+    // 3. Cross-gable collar ties stay strictly inside the 12:12 outer roof skin
+    const crossPeakY = 3.188 + 0.02 + (5.893 / 2) * 1.0
+    const crossCollarTies = g.members.filter((m) => m.sourceNodeId === 'roof_cross_1212' && m.role === 'collar-tie')
+    expect(crossCollarTies.length).toBeGreaterThanOrEqual(5)
+    for (const ct of crossCollarTies) {
+      for (const pt of [ct.start!, ct.end!]) {
+        const roofOuterTopAtX = crossPeakY + 0.12 * Math.SQRT2 - Math.abs(pt[0] - -0.737) * 1.0
+        const topY = pt[1] + (ct.depthM! / 2) * Math.SQRT2
+        expect(topY).toBeLessThanOrEqual(roofOuterTopAtX + 0.005)
+      }
+    }
+
+    // 4. Cross-gable barge rafters stay inset inside halfSpan + sideOverhang
+    const barges = g.members.filter((m) => m.sourceNodeId === 'roof_cross_1212' && m.role === 'barge-rafter')
+    expect(barges.length).toBe(2)
+    for (const b of barges) {
+      const dx = Math.abs(b.end![0] - -0.737)
+      expect(dx).toBeLessThanOrEqual(5.893 / 2 + 0.305 - 0.02)
+    }
+  })
+
+  test('Phase 1 /audit-fix: disjoint diagonal lower wall does NOT drop stepped-up gable ceiling joists', () => {
+    const scene: Record<string, any> = {
+      lvl_1: { id: 'lvl_1', type: 'level', elevation: 0, height: 2.743 },
+      roof_stepped: {
+        id: 'roof_stepped',
+        type: 'roof-segment',
+        parentId: 'lvl_1',
+        roofType: 'gable',
+        position: [2.0, 3.188, 2.0], // local footprint approx X[0..4], Z[0..4]
+        rotation: 0,
+        width: 4.0,
+        depth: 4.0,
+        pitch: 30,
+        overhang: 0.3,
+        wallHeight: 0.14,
+        metadata: {},
+      },
+      // Diagonal wall whose world AABB [-2..3.5] x [-2..3.5] overlaps [0..4]x[0..4],
+      // yet the line segment itself passes ~1.4m outside corner (0,0) and never enters the footprint!
+      wall_disjoint_diag: {
+        id: 'wall_disjoint_diag',
+        type: 'wall',
+        parentId: 'lvl_1',
+        start: [-2.0, 1.5],
+        end: [1.5, -2.0],
+        height: 2.743,
+        thickness: 0.15,
+      },
+    }
+    const g = compileStructuralFramingGraph(scene)
+    const joists = g.members.filter((m) => m.sourceNodeId === 'roof_stepped' && m.role === 'ceiling-joist')
+    expect(joists.length).toBeGreaterThanOrEqual(4)
+    for (const j of joists) {
+      // Must remain at 3.188 + 0.08 = 3.268m (NOT dropped to 2.743 + 0.08 = 2.823m!)
+      expect(j.start![1]).toBeCloseTo(3.188 + 0.08, 2)
+    }
+  })
 })
