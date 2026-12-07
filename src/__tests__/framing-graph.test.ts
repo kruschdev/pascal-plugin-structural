@@ -4,6 +4,7 @@ import {
   compileStructuralFramingGraph,
   diffStructuralFramingGraphs,
   exportFramingGraphCypher,
+  extractHvacDuctSegments,
   sampleVaultCeilingSurface,
 } from '../irc'
 
@@ -531,5 +532,337 @@ describe('Structural Framing Graph Solver (Vault-Aware Cascading DAG)', () => {
     const cypher = exportFramingGraphCypher(poisoned)
     expect(cypher).not.toContain('NaN')
     expect(cypher).not.toContain('Infinity')
+  })
+
+  test('HVAC-aware framing coordination: ANSI/TPI-1 attic chase, merged R802.9 headed joist openings & interior gable-stud suppression', () => {
+    const hvacScene: Record<string, any> = {
+      lvl: { id: 'lvl', type: 'level', elevation: 0, height: 2.743 },
+      roof_main: {
+        id: 'roof_main',
+        type: 'roof-segment',
+        parentId: 'lvl',
+        roofType: 'gable',
+        position: [0, 2.743, 0],
+        rotation: 0,
+        width: 10,
+        depth: 8,
+        pitch: 30,
+        overhang: 0.3,
+      },
+      // Abutting east gable sharing the X=+5.0 plane inside roof_main's attic -> interior gable studs suppressed!
+      roof_east_wing: {
+        id: 'roof_east_wing',
+        type: 'roof-segment',
+        parentId: 'lvl',
+        roofType: 'gable',
+        position: [8, 2.743, 0],
+        rotation: 0,
+        width: 6.4,
+        depth: 8,
+        pitch: 30,
+        overhang: 0.3,
+      },
+      // Side-by-side 24"x8" supply & 26"x10" return trunks rising through ceiling joists into the central attic chase
+      duct_supply: {
+        id: 'duct_supply',
+        type: 'hvac:duct-run',
+        parentId: 'lvl',
+        name: '24"x8" Main Supply Trunk',
+        shape: 'rectangular',
+        width: 24,
+        height: 8,
+        insulationR: 8,
+        path: [
+          [2.0, 2.2, -0.35],
+          [2.0, 3.45, -0.35],
+          [-4.0, 3.45, -0.35],
+        ],
+      },
+      duct_return: {
+        id: 'duct_return',
+        type: 'hvac:duct-run',
+        parentId: 'lvl',
+        name: '26"x10" Return Air Trunk',
+        shape: 'rectangular',
+        width: 26,
+        height: 10,
+        insulationR: 8,
+        path: [
+          [-3.5, 2.74, 0.25],
+          [-3.5, 3.55, 0.25],
+          [2.15, 3.55, 0.25],
+          [2.15, 2.2, 0.25],
+        ],
+      },
+      // West gable exhaust duct piercing X=-5.0 exterior gable plane -> splits hit gable stud into upper/lower cripples
+      duct_exhaust: {
+        id: 'duct_exhaust',
+        type: 'hvac:duct-run',
+        parentId: 'lvl',
+        name: '6" Bath Exhaust',
+        shape: 'round',
+        diameter: 6,
+        insulationR: 6,
+        path: [
+          [-3.0, 3.25, 0.0],
+          [-5.4, 3.25, 0.0],
+        ],
+      },
+    }
+
+    const extracted = extractHvacDuctSegments(hvacScene)
+    expect(extracted.segments.length).toBe(6)
+
+    const g = compileStructuralFramingGraph(hvacScene)
+
+    // 1. ANSI/TPI-1 open central attic chase leaves central trunk corridor [Z in -0.50..+0.50, Y in 3.05..3.65] on roof_main free of webs/king-posts
+    const chaseBlockers = g.members.filter((m) => {
+      if (m.sourceNodeId !== 'roof_main' || m.geomKind !== 'segment' || !m.start || !m.end) return false
+      if (m.role !== 'king-post' && m.role !== 'truss-web' && m.role !== 'lateral-strongback') return false
+      const minY = Math.min(m.start[1], m.end[1])
+      const maxY = Math.max(m.start[1], m.end[1])
+      const minZ = Math.min(m.start[2], m.end[2])
+      const maxZ = Math.max(m.start[2], m.end[2])
+      return maxY > 3.05 && minY < 3.65 && maxZ > -0.50 && minZ < 0.50
+    })
+    expect(chaseBlockers.length).toBe(0)
+
+    // 2. Merged IRC R802.9 headed ceiling-joist opening frames around side-by-side risers at X=2.0..2.7 with LUS210 hangers and 0 mid-opening headers
+    const trimmerHeaders = g.members.filter(
+      (m) =>
+        m.role === 'ceiling-joist' &&
+        m.visualBucket === 'header-beam' &&
+        m.sourceNodeId === 'roof_main' &&
+        m.start &&
+        m.start[0] > 1.0,
+    )
+    expect(trimmerHeaders.length).toBeGreaterThanOrEqual(2)
+    for (const hdr of trimmerHeaders) {
+      const hz = hdr.start![2]
+      // Headers sit strictly outside the merged [-0.35 - halfW, +0.25 + halfW] riser zone!
+      expect(hz < -0.68 || hz > 0.62).toBe(true)
+    }
+    expect(g.summary.hardwareBySku.LUS210).toBeGreaterThanOrEqual(2)
+    const lusHangers = g.hardware.filter((h) => h.sku === 'LUS210' && h.sourceNodeId === 'roof_main')
+    expect(lusHangers.length).toBeGreaterThanOrEqual(2)
+    for (const h of lusHangers) {
+      expect(h.attachedMemberIds.length).toBe(2)
+    }
+
+    // 3. Shared interior gable plane at X ≈ +5.0 suppresses interior gable studs while exterior X = -5.0 gable keeps studs
+    const sharedInteriorGableStuds = g.members.filter(
+      (m) => m.role === 'gable-stud' && m.start && Math.abs(m.start[0] - 5.0) < 0.15,
+    )
+    const westExteriorGableStuds = g.members.filter(
+      (m) => m.role === 'gable-stud' && m.start && Math.abs(m.start[0] - -5.0) < 0.15,
+    )
+    expect(sharedInteriorGableStuds.length).toBe(0)
+    expect(westExteriorGableStuds.length).toBeGreaterThan(4)
+  })
+
+  test('clips buried cross-gable rafters and interior sub-fascias under a taller rotated N-S main gable & frames rotated R802.9 openings', () => {
+    const crossRoofScene: Record<string, any> = {
+      lvl: { id: 'lvl', type: 'level', elevation: 0, height: 2.743 },
+      roof_main_ns: {
+        id: 'roof_main_ns',
+        type: 'roof-segment',
+        parentId: 'lvl',
+        roofType: 'gable',
+        position: [0, 2.743, 0],
+        width: 16,
+        depth: 10,
+        pitch: 32,
+        wallHeight: 0.14,
+        overhang: 0.30,
+        rotation: Math.PI / 2,
+        metadata: {},
+      },
+      roof_cross_ew: {
+        id: 'roof_cross_ew',
+        type: 'roof-segment',
+        parentId: 'lvl',
+        roofType: 'gable',
+        position: [3.5, 2.743, 0],
+        width: 8,
+        depth: 5.5,
+        pitch: 28,
+        wallHeight: 0.14,
+        overhang: 0.30,
+        rotation: 0,
+        metadata: {},
+      },
+      plenum_ns: {
+        id: 'plenum_ns',
+        type: 'hvac:plenum',
+        levelId: 'lvl',
+        position: [0.0, 2.55, 2.0],
+        width: 0.75,
+        depth: 0.55,
+        heightM: 0.85,
+      },
+    }
+
+    const g = compileStructuralFramingGraph(crossRoofScene)
+    // Rotated N-S gable frames a multi-joist IRC R802.9 opening around `plenum_ns` with 2-member LUS210 hangers
+    const nsHeaders = g.members.filter(
+      (m) => m.sourceNodeId === 'roof_main_ns' && m.role === 'ceiling-joist' && m.visualBucket === 'header-beam',
+    )
+    expect(nsHeaders.length).toBeGreaterThanOrEqual(2)
+    const nsHangers = g.hardware.filter((h) => h.sourceNodeId === 'roof_main_ns' && h.sku === 'LUS210')
+    expect(nsHangers.length).toBeGreaterThanOrEqual(4)
+    for (const h of nsHangers) {
+      expect(h.attachedMemberIds.length).toBe(2)
+    }
+
+    // Cross-gable sub-fascia and common-rafters should not run deep inside the N-S main gable's central attic [-2.5 < X < +2.5]
+    const buriedCrossSubFascia = g.members.filter(
+      (m) =>
+        m.sourceNodeId === 'roof_cross_ew' &&
+        m.role === 'sub-fascia' &&
+        m.start &&
+        m.end &&
+        Math.min(m.start[0], m.end[0]) < 1.5,
+    )
+    expect(buriedCrossSubFascia.length).toBe(0)
+
+    const buriedCrossRaftersAtCenter = g.members.filter(
+      (m) =>
+        m.sourceNodeId === 'roof_cross_ew' &&
+        m.role === 'common-rafter' &&
+        m.start &&
+        m.end &&
+        Math.min(m.start[0], m.end[0]) < 1.0 &&
+        Math.max(m.start[0], m.end[0]) < 1.0,
+    )
+    expect(buriedCrossRaftersAtCenter.length).toBe(0)
+  })
+
+  test('multi-story explicit elevation accumulation, plenum gable-stud crippling, long-plate lineset clipping & xEnd trimmer bearing', () => {
+    const multiStoryScene: Record<string, any> = {
+      bldg: {
+        id: 'bldg',
+        type: 'building',
+        position: [0, 0, 0],
+        children: ['lvl_0', 'lvl_1'],
+      },
+      // Level 0 has explicit raised crawlspace elevation 0.60m; Level 1 omits elevation -> must accumulate to 0.60 + 2.80 = 3.40m!
+      lvl_0: {
+        id: 'lvl_0',
+        type: 'level',
+        parentId: 'bldg',
+        elevation: 0.6,
+        height: 2.8,
+      },
+      lvl_1: {
+        id: 'lvl_1',
+        type: 'level',
+        parentId: 'bldg',
+        height: 2.743,
+      },
+      // 24m long wall on Level 1 pierced by a narrow 2" copper lineset -> slab windowing must split top-plate cleanly
+      wall_long: {
+        id: 'wall_long',
+        type: 'wall',
+        parentId: 'lvl_1',
+        start: [-12, -3],
+        end: [12, -3],
+        height: 2.743,
+        thickness: 0.14,
+      },
+      lineset_narrow: {
+        id: 'lineset_narrow',
+        type: 'hvac:duct-run',
+        levelId: 'lvl_1',
+        shape: 'round',
+        diameter: 2,
+        material: 'copper-lineset',
+        path: [
+          [0.2, 2.7, -4.0],
+          [0.2, 2.7, -2.0],
+        ],
+      },
+      roof_container: {
+        id: 'roof_container',
+        type: 'roof',
+        parentId: 'lvl_1',
+        position: [0, 2.743, 0],
+        rotation: 0,
+      },
+      // Gable roof inside a parent `roof` container (`seg.position = [0, 0, 0]`, offset carried on `roof_container`)!
+      roof_top: {
+        id: 'roof_top',
+        type: 'roof-segment',
+        parentId: 'roof_container',
+        roofType: 'gable',
+        position: [0, 0, 0],
+        width: 4.3,
+        depth: 6.0,
+        pitch: 33.7,
+        wallHeight: 0.14,
+        overhang: 0.3,
+        rotation: 0,
+        metadata: {},
+      },
+      plenum_gable: {
+        id: 'plenum_gable',
+        type: 'hvac:plenum',
+        levelId: 'lvl_1',
+        position: [-2.07, 3.2, 0.0], // intersects west gable-stud plane at xStart = -2.07m, world Y = 3.40 + 3.20 = 6.60m!
+        width: 0.5,
+        depth: 0.6,
+        heightM: 0.5,
+      },
+      riser_near_end: {
+        id: 'riser_near_end',
+        type: 'hvac:duct-run',
+        levelId: 'lvl_1',
+        shape: 'round',
+        diameter: 8,
+        path: [
+          [1.99, 2.4, 0.5],
+          [1.99, 3.3, 0.5],
+        ],
+      },
+    }
+
+    const hvac = extractHvacDuctSegments(multiStoryScene)
+    const linesetSeg = hvac.segments.find((s) => s.id.startsWith('lineset_narrow'))
+    expect(linesetSeg).toBeDefined()
+    // Level 1 world base Y must equal 0.60 + 2.80 = 3.40m -> lineset world Y = 3.40 + 2.70 = 6.10m!
+    expect(linesetSeg!.start[1]).toBeCloseTo(6.1, 3)
+
+    const g = compileStructuralFramingGraph(multiStoryScene)
+    // 24m wall top-plate at Y ≈ 6.105m must be split around X = 0.2m by the 2" lineset into 2 clean pieces
+    const topPlates = g.members.filter((m) => m.sourceNodeId === 'wall_long' && m.role === 'wall-top-plate')
+    expect(topPlates.length).toBe(2)
+
+    // West gable studs near Z = 0 must NOT span continuously across plenum_gable [6.35m..6.85m]
+    const clashingGableStuds = g.members.filter(
+      (m) =>
+        m.sourceNodeId === 'roof_top' &&
+        m.role === 'gable-stud' &&
+        m.start &&
+        m.end &&
+        Math.abs(m.start[0] - -2.07) < 0.08 &&
+        Math.abs(m.start[2]) < 0.25 &&
+        Math.min(m.start[1], m.end[1]) < 6.4 &&
+        Math.max(m.start[1], m.end[1]) > 6.8,
+    )
+    expect(clashingGableStuds.length).toBe(0)
+
+    // Trimmer headers around riser_near_end must bear on actual ceiling-joist X coordinates
+    const roofJoistXs = new Set(
+      g.members
+        .filter((m) => m.sourceNodeId === 'roof_top' && m.role === 'ceiling-joist' && m.visualBucket !== 'header-beam' && m.start)
+        .map((m) => Number(m.start![0].toFixed(3))),
+    )
+    const roofHeaders = g.members.filter(
+      (m) => m.sourceNodeId === 'roof_top' && m.role === 'ceiling-joist' && m.visualBucket === 'header-beam' && m.start && m.end,
+    )
+    expect(roofHeaders.length).toBeGreaterThanOrEqual(2)
+    for (const hdr of roofHeaders) {
+      expect(roofJoistXs.has(Number(hdr.start![0].toFixed(3)))).toBe(true)
+      expect(roofJoistXs.has(Number(hdr.end![0].toFixed(3)))).toBe(true)
+    }
   })
 })
