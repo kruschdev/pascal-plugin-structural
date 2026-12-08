@@ -372,6 +372,29 @@ export function autopopulateStructuralScene(
   }
   createdNodes.push(assemblyNode)
 
+  // Snap bbox-derived anchor points onto the actual wall shell so splayed / L-shaped
+  // footprints never place aggregate connectors in empty yard at the bounding-box edge.
+  const snapToShell = (x: number, z: number): [number, number] => {
+    let best: [number, number] = [x, z]
+    let bestD = Number.POSITIVE_INFINITY
+    for (const w of walls) {
+      const a = w.start as [number, number]
+      const b = w.end as [number, number]
+      const dx = b[0] - a[0]
+      const dz = b[1] - a[1]
+      const lenSq = dx * dx + dz * dz
+      const t = lenSq > 1e-9 ? Math.max(0, Math.min(1, ((x - a[0]) * dx + (z - a[1]) * dz) / lenSq)) : 0
+      const px = a[0] + t * dx
+      const pz = a[1] + t * dz
+      const d = Math.hypot(x - px, z - pz)
+      if (d < bestD) {
+        bestD = d
+        best = [Number(px.toFixed(3)), Number(pz.toFixed(3))]
+      }
+    }
+    return best
+  }
+
   const emitConnector = (params: {
     sku: string
     position: Vec3
@@ -1127,9 +1150,10 @@ export function autopopulateStructuralScene(
     // Hurricane ties along both eave walls (per rafter/truss bearing)
     const tieSku = roofSizing.hurricaneTieSku
     const tieCount = Math.max(8, Math.ceil((longSpanFt * 12) / roofSizing.spacingIn) * 2)
+    const [tieX, tieZ] = snapToShell((minX + maxX) / 2, minZ)
     emitConnector({
       sku: tieSku,
-      position: [(minX + maxX) / 2, levelBaseY + defaultWallHeightM, minZ],
+      position: [tieX, levelBaseY + defaultWallHeightM, tieZ],
       quantity: tieCount,
       attachedNodeIds: [assemblyId],
       name: `${tieSku} Hurricane Ties (x${tieCount} @ ${roofSizing.spacingIn}" OC both eaves)`,
@@ -1137,16 +1161,18 @@ export function autopopulateStructuralScene(
 
     // Framing angles / shear transfer clips (A35 + LTP4) at rim-to-plate & gable bracing
     const clipQty = Math.max(12, Math.ceil((footprintWidthFt + footprintDepthFt) / 2))
+    const [a35X, a35Z] = snapToShell(minX, (minZ + maxZ) / 2)
     emitConnector({
       sku: 'A35',
-      position: [minX, levelBaseY + defaultWallHeightM, (minZ + maxZ) / 2],
+      position: [a35X, levelBaseY + defaultWallHeightM, a35Z],
       quantity: clipQty,
       attachedNodeIds: [assemblyId],
       name: `A35 Framing Angles (x${clipQty} gable & blocking shear transfer)`,
     })
+    const [ltpX, ltpZ] = snapToShell(maxX, (minZ + maxZ) / 2)
     emitConnector({
       sku: 'LTP4',
-      position: [maxX, levelBaseY, (minZ + maxZ) / 2],
+      position: [ltpX, levelBaseY, ltpZ],
       quantity: clipQty,
       attachedNodeIds: [assemblyId],
       name: `LTP4 Lateral Tie Plates (x${clipQty} rim-to-plate shear transfer)`,
@@ -1291,9 +1317,10 @@ export function autopopulateStructuralScene(
   if (needsStraps || design.storiesAbove >= 1) {
     const strapSku = needsHeavyStrap ? 'MSTC40' : 'MSTA36'
     const strapQty = Math.max(8, Math.ceil(((footprintWidthFt + footprintDepthFt) * 2) / 12))
+    const [strapX, strapZ] = snapToShell(minX, minZ)
     emitConnector({
       sku: strapSku,
-      position: [minX, levelBaseY + defaultWallHeightM - 0.3, minZ],
+      position: [strapX, levelBaseY + defaultWallHeightM - 0.3, strapZ],
       quantity: strapQty,
       attachedNodeIds: [assemblyId],
       name: `${strapSku} Continuous Uplift / Collector Straps (x${strapQty})`,
@@ -1350,8 +1377,10 @@ export function autopopulateStructuralScene(
       }
       const anchorX = Number.isFinite(bwlMinX) ? bwlMinX : minX
       const anchorZ = Number.isFinite(bwlMinZ) ? bwlMinZ : minZ
-      const hdPos: Vec3 =
+      const hdRaw: Vec3 =
         bwl.axis === 'X' ? [anchorX + 0.15, bwlBaseY, bwl.offsetM] : [bwl.offsetM, bwlBaseY, anchorZ + 0.15]
+      const [hdX, hdZ] = snapToShell(hdRaw[0], hdRaw[2])
+      const hdPos: Vec3 = [hdX, hdRaw[1], hdZ]
       emitConnector({
         sku: hdSku,
         position: hdPos,
@@ -1393,9 +1422,10 @@ export function autopopulateStructuralScene(
     const perimFt = totalPerimFt > 0 ? totalPerimFt : (footprintWidthFt + footprintDepthFt) * 2
     const boltSpacingFt = design.storiesAbove >= 2 || highSeismic ? 4 : 6
     const boltQty = Math.max(8, Math.ceil(perimFt / boltSpacingFt) + 4)
+    const [sillX, sillZ] = snapToShell((minX + maxX) / 2, minZ)
     emitConnector({
       sku: 'SSTB16',
-      position: [(minX + maxX) / 2, levelBaseY + 0.04, minZ],
+      position: [sillX, levelBaseY + 0.04, sillZ],
       quantity: boltQty,
       attachedNodeIds: [assemblyId],
       name: `SSTB16 Foundation Sill Anchor Bolts (x${boltQty} @ ${boltSpacingFt}' OC, IRC R403.1.6)`,
@@ -1403,7 +1433,7 @@ export function autopopulateStructuralScene(
     if (highSeismic) {
       emitConnector({
         sku: 'BP3x3',
-        position: [(minX + maxX) / 2, levelBaseY + 0.04, minZ],
+        position: [sillX, levelBaseY + 0.04, sillZ],
         quantity: boltQty,
         attachedNodeIds: [assemblyId],
         name: `BP3x3 Seismic Plate Washers (x${boltQty} @ ${boltSpacingFt}' OC, IRC R602.11.1)`,
